@@ -14,6 +14,7 @@ foreach ([0, 1, 1 << 16, (5 << 16) | 3, -1, PHP_INT_MAX, PHP_INT_MIN] as $id) {
     $results[] = $server->acceptLogin($id, "der");
     $results[] = $server->sendRawBatch($id, "	");
     $results[] = $server->sendUnreliable($id, "");
+    $results[] = $server->sendReceipt($id, 1);
 }
 var_dump(count($results), array_unique($results, SORT_REGULAR));
 var_dump($server->poll(16, 20));
@@ -21,7 +22,7 @@ var_dump($server->getStatistics()["sessions"]);
 $server->stop(0);
 ?>
 --EXPECT--
-int(42)
+int(49)
 array(1) {
   [0]=>
   bool(false)

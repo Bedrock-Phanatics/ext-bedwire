@@ -11,9 +11,14 @@ const Statistics = host_mod.Statistics;
 const Event = host_mod.Event;
 const Command = host_mod.Command;
 const Reason = host_mod.Reason;
+const Overload = host_mod.Overload;
 const Authority = nethernet.identity_issuer.Authority;
 
 const Phase = enum { free, open, draining };
+
+const Receipt = struct { id: u64, sent_at: u64 };
+/// Receipts a session can have waiting. Past this the newest one absorbs the next, which only delays its event.
+const max_receipts = 16;
 
 const Slot = struct {
     owner: *Worker = undefined,
@@ -33,6 +38,11 @@ const Slot = struct {
     refilled_ms: u64 = 0,
     byte_tokens: u64 = 0,
     bytes_refilled_ms: u64 = 0,
+    /// Compressed bytes handed to the reliable channel, which receipts measure the send buffer against.
+    reliable_sent: u64 = 0,
+    /// Oldest first, so `sent_at` only grows along the list.
+    receipts: [max_receipts]Receipt = undefined,
+    receipts_len: u8 = 0,
 };
 
 /// Bedwire's view of the JWKS that nethernet's authority last fetched.
@@ -126,6 +136,8 @@ pub const Worker = struct {
     const command_bytes_per_turn = 1024 * 1024;
     const messages_per_turn = 64;
     const drain_poll_ms = 10;
+    /// Nothing signals when SCTP takes data out of the send buffer, so waiting receipts are checked on a timer.
+    const receipt_poll_ms = 2;
 
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -151,6 +163,8 @@ pub const Worker = struct {
     active: []u32,
     active_len: usize = 0,
     draining: usize = 0,
+    /// Slots with receipts waiting.
+    receipting: usize = 0,
     group: [host_mod.max_packets_per_batch][]const u8 = undefined,
     /// Sessions point here, so it lives as long as the worker.
     directions: ?bedwire.Directions,
@@ -160,6 +174,7 @@ pub const Worker = struct {
     closed_bytes_sent: u64 = 0,
     next_tick_ms: u64 = 0,
     next_drain_ms: u64 = 0,
+    next_receipt_ms: u64 = 0,
     shutdown_deadline: ?u64 = null,
     stalled: bool = false,
     dirty: bool = false,
@@ -302,6 +317,10 @@ pub const Worker = struct {
                 self.drainClosing(now);
                 self.next_drain_ms = now + drain_poll_ms;
             }
+            if (self.receipting != 0 and now >= self.next_receipt_ms) {
+                self.pollReceipts();
+                self.next_receipt_ms = now + receipt_poll_ms;
+            }
             if (now >= self.next_tick_ms) {
                 self.tick(now);
                 self.next_tick_ms = now + self.config.stats_interval_ms;
@@ -327,6 +346,7 @@ pub const Worker = struct {
     fn waitUntil(self: *Worker, now: u64) std.Io.Timeout {
         var until = self.next_tick_ms;
         if (self.draining != 0) until = @min(until, now + drain_poll_ms);
+        if (self.receipting != 0) until = @min(until, self.next_receipt_ms);
         if (self.shutdown_deadline) |end| until = @min(until, end);
         var earliest = std.Io.Clock.awake.now(self.io).addDuration(.fromMilliseconds(@intCast(until -| now)));
         // A stalled session isn't polled, so its deadline would only wake the loop to find it still due
@@ -554,6 +574,7 @@ pub const Worker = struct {
             self.commitEvent();
         }
         self.shared.live[index].store(0, .release);
+        self.dropReceipts(slot);
         if (slot.phase == .draining) self.draining -= 1;
         if (slot.timed) self.timed -= 1;
 
@@ -584,6 +605,8 @@ pub const Worker = struct {
             .timeout => self.stats.timeouts += 1,
             else => {},
         }
+        // PHP forgets a closed session's receipts, so none are answered after its disconnect
+        self.dropReceipts(slot);
         slot.session.beginClose();
         slot.phase = .draining;
         slot.drain_deadline_ms = now + slot.connection.options.graceful_shutdown_timeout_ms;
@@ -594,6 +617,60 @@ pub const Worker = struct {
     fn fail(self: *Worker, slot: *Slot, reason: Reason) void {
         self.close(slot, reason, self.clock());
         slot.connection.close();
+    }
+
+    fn overload(self: *Worker, slot: *Slot, cause: Overload) void {
+        if (slot.phase == .open) switch (cause) {
+            .send_buffer => self.stats.overload_send_buffer += 1,
+            .packet_rate => self.stats.overload_packet_rate += 1,
+            .byte_rate => self.stats.overload_byte_rate += 1,
+            .event_queue => self.stats.overload_event_queue += 1,
+        };
+        self.fail(slot, .overload);
+    }
+
+    fn queueReceipt(self: *Worker, slot: *Slot, id: u64) void {
+        const receipt: Receipt = .{ .id = id, .sent_at = slot.reliable_sent };
+        if (slot.receipts_len == max_receipts) {
+            slot.receipts[max_receipts - 1] = receipt;
+        } else {
+            if (slot.receipts_len == 0) self.receipting += 1;
+            slot.receipts[slot.receipts_len] = receipt;
+            slot.receipts_len += 1;
+        }
+        self.settleReceipts(slot);
+    }
+
+    /// A receipt is answered once the reliable send buffer holds no more than what was sent after it. The buffer
+    /// counts framing on top of these bytes and drains in order, so by then everything ahead of the receipt is gone.
+    fn settleReceipts(self: *Worker, slot: *Slot) void {
+        const len = slot.receipts_len;
+        if (len == 0) return;
+        const buffered = slot.connection.diagnostics().reliable.buffered_outgoing_bytes orelse 0;
+        var done: usize = 0;
+        while (done < len and buffered <= slot.reliable_sent - slot.receipts[done].sent_at) done += 1;
+        if (done == 0) return;
+        // A full event ring keeps them waiting for the next poll
+        const out = self.emit(.receipt, 16) orelse return;
+        std.mem.writeInt(u64, out[0..8], self.sessionId(slot), .little);
+        std.mem.writeInt(u64, out[8..16], slot.receipts[done - 1].id, .little);
+        self.commitEvent();
+        std.mem.copyForwards(Receipt, slot.receipts[0 .. len - done], slot.receipts[done..len]);
+        slot.receipts_len = @intCast(len - done);
+        if (slot.receipts_len == 0) self.receipting -= 1;
+    }
+
+    fn pollReceipts(self: *Worker) void {
+        for (self.active[0..self.active_len]) |index| {
+            const slot = &self.slots[index];
+            if (slot.phase == .open) self.settleReceipts(slot);
+        }
+    }
+
+    fn dropReceipts(self: *Worker, slot: *Slot) void {
+        if (slot.receipts_len == 0) return;
+        slot.receipts_len = 0;
+        self.receipting -= 1;
     }
 
     fn pumpConnections(self: *Worker) bool {
@@ -679,14 +756,15 @@ pub const Worker = struct {
                 continue;
             }
             if (!self.takeBytes(slot, message.data.len)) {
-                self.fail(slot, .overload);
+                self.overload(slot, .byte_rate);
                 continue;
             }
-            self.ingest(slot, message.data) catch |err| self.fail(slot, switch (err) {
-                error.EventQueueFull, error.PacketRate => .overload,
-                error.Unauthenticated => .authentication,
-                else => .protocol,
-            });
+            self.ingest(slot, message.data) catch |err| switch (err) {
+                error.EventQueueFull => self.overload(slot, .event_queue),
+                error.PacketRate => self.overload(slot, .packet_rate),
+                error.Unauthenticated => self.fail(slot, .authentication),
+                else => self.fail(slot, .protocol),
+            };
         }
         return .busy;
     }
@@ -870,6 +948,7 @@ pub const Worker = struct {
             .send_unreliable => slot.connection.send(bytes[8..], .unreliable) catch {
                 self.stats.unreliable_dropped += 1;
             },
+            .receipt => self.queueReceipt(slot, std.mem.readInt(u64, bytes[8..16], .little)),
         }
     }
 
@@ -958,8 +1037,9 @@ pub const Worker = struct {
         self.stats.batches_sent += 1;
         slot.connection.send(frame.bytes, .reliable) catch |err| {
             // A peer that stops reading until its send buffer fills is disconnected rather than buffered without bound.
-            self.fail(slot, if (err == error.Backpressure) .overload else .remote);
+            if (err == error.Backpressure) self.overload(slot, .send_buffer) else self.fail(slot, .remote);
             return err;
         };
+        slot.reliable_sent += frame.bytes.len;
     }
 };

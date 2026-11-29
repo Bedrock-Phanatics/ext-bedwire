@@ -129,6 +129,12 @@ const Server = struct {
         return queued((try self.get()).sendUnreliable(@bitCast(session), payload));
     }
 
+    /// Queues a receipt behind what was already sent; EVENT_RECEIPT reports it once those sends left the send buffer.
+    pub fn sendReceipt(self: *Server, session: i64, receipt: i64) !bool {
+        const id = std.math.cast(u64, receipt) orelse return exception.argumentValueError(2, "must not be negative", .{});
+        return queued((try self.get()).sendReceipt(@bitCast(session), id));
+    }
+
     /// A handle another thread can pass to waitForEvents, to wake an event loop as soon as events arrive.
     pub fn eventSignal(self: *Server) !i64 {
         return @bitCast((try self.get()).shared.signal_handle);
@@ -338,6 +344,10 @@ fn appendEvent(list: *Array.ListBuilder, event: native.Delivered) void {
         .unreliable => |unreliable| {
             list.append(.int, @bitCast(unreliable.session));
             list.append(.string, unreliable.bytes);
+        },
+        .receipt => |receipt| {
+            list.append(.int, @bitCast(receipt.session));
+            list.append(.int, @bitCast(receipt.id));
         },
         .disconnect => |disconnect| {
             list.append(.int, @bitCast(disconnect.session));

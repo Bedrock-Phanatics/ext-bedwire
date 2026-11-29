@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 462d6c85c150b5643d0fc42666c7a7c0affa94b9 */
+ * Stub hash: 7292ec5cd3f8445d09a9ad2a4ee46e741171fc37 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Bedwire_Server___construct, 0, 0, 3)
 	ZEND_ARG_TYPE_INFO(0, address, IS_STRING, 0)
@@ -48,6 +48,11 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Bedwire_Server_sendUnreliable, 0, 2, _IS_BOOL, 0)
 	ZEND_ARG_TYPE_INFO(0, session, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO(0, payload, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Bedwire_Server_sendReceipt, 0, 2, _IS_BOOL, 0)
+	ZEND_ARG_TYPE_INFO(0, session, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, receipt, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Bedwire_Server_eventSignal arginfo_class_Bedwire_Server_getPort
@@ -148,6 +153,7 @@ ZEND_METHOD(Bedwire_Server, send);
 ZEND_METHOD(Bedwire_Server, sendBatch);
 ZEND_METHOD(Bedwire_Server, sendRawBatch);
 ZEND_METHOD(Bedwire_Server, sendUnreliable);
+ZEND_METHOD(Bedwire_Server, sendReceipt);
 ZEND_METHOD(Bedwire_Server, eventSignal);
 ZEND_METHOD(Bedwire_Server, waitForEvents);
 ZEND_METHOD(Bedwire_Server, disconnect);
@@ -176,6 +182,7 @@ static const zend_function_entry class_Bedwire_Server_methods[] = {
 	ZEND_ME(Bedwire_Server, sendBatch, arginfo_class_Bedwire_Server_sendBatch, ZEND_ACC_PUBLIC)
 	ZEND_ME(Bedwire_Server, sendRawBatch, arginfo_class_Bedwire_Server_sendRawBatch, ZEND_ACC_PUBLIC)
 	ZEND_ME(Bedwire_Server, sendUnreliable, arginfo_class_Bedwire_Server_sendUnreliable, ZEND_ACC_PUBLIC)
+	ZEND_ME(Bedwire_Server, sendReceipt, arginfo_class_Bedwire_Server_sendReceipt, ZEND_ACC_PUBLIC)
 	ZEND_ME(Bedwire_Server, eventSignal, arginfo_class_Bedwire_Server_eventSignal, ZEND_ACC_PUBLIC)
 	ZEND_ME(Bedwire_Server, waitForEvents, arginfo_class_Bedwire_Server_waitForEvents, ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
 	ZEND_ME(Bedwire_Server, disconnect, arginfo_class_Bedwire_Server_disconnect, ZEND_ACC_PUBLIC)
@@ -265,6 +272,12 @@ static zend_class_entry *register_class_Bedwire_Server(void)
 	zend_string *const_EVENT_UNRELIABLE_name = zend_string_init_interned("EVENT_UNRELIABLE", sizeof("EVENT_UNRELIABLE") - 1, 1);
 	zend_declare_typed_class_constant(class_entry, const_EVENT_UNRELIABLE_name, &const_EVENT_UNRELIABLE_value, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_LONG));
 	zend_string_release(const_EVENT_UNRELIABLE_name);
+
+	zval const_EVENT_RECEIPT_value;
+	ZVAL_LONG(&const_EVENT_RECEIPT_value, 6);
+	zend_string *const_EVENT_RECEIPT_name = zend_string_init_interned("EVENT_RECEIPT", sizeof("EVENT_RECEIPT") - 1, 1);
+	zend_declare_typed_class_constant(class_entry, const_EVENT_RECEIPT_name, &const_EVENT_RECEIPT_value, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_LONG));
+	zend_string_release(const_EVENT_RECEIPT_name);
 
 	zval const_REASON_REMOTE_value;
 	ZVAL_LONG(&const_REASON_REMOTE_value, 0);

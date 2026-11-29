@@ -46,6 +46,7 @@ pub const Owned = union(native.Event) {
     packet: struct { session: u64, bytes: []u8 },
     login: u64,
     unreliable: struct { session: u64, bytes: []u8 },
+    receipt: struct { session: u64, id: u64 },
 
     pub fn deinit(self: Owned) void {
         switch (self) {
@@ -66,6 +67,7 @@ pub fn nextEvent(host: *native.Host, timeout_ms: u32) !Owned {
                 .packet => |p| .{ .packet = .{ .session = p.session, .bytes = try testing.allocator.dupe(u8, p.bytes) } },
                 .login => |l| .{ .login = l.session },
                 .unreliable => |u| .{ .unreliable = .{ .session = u.session, .bytes = try testing.allocator.dupe(u8, u.bytes) } },
+                .receipt => |r| .{ .receipt = .{ .session = r.session, .id = r.id } },
             };
             host.releaseEvents();
             return owned;

@@ -69,6 +69,8 @@ Bedwire\Nbt runs on the calling PHP thread with no network involved.
 - NetherNet then pauses SCTP reads, so slow PHP ticks throttle the senders instead of dropping packets or growing memory.
 - Space for every live session's disconnect event is always held back.
 - A client that stops reading until its send buffer (`send_buffer_bytes`) fills is disconnected with `REASON_OVERLOAD`.
+- Bulk senders, such as resource pack downloads, pace themselves with `sendReceipt()`: a receipt is answered once the reliable send buffer holds no more than what was sent after it, so keeping a bounded amount unanswered never fills the buffer. Waiting receipts are checked every 2 ms, and at most 16 per session are kept, after which the newest absorbs the next.
+- Overload disconnects are also counted by cause: `overload_send_buffer`, `overload_packet_rate`, `overload_byte_rate` and `overload_event_queue`.
 
 **Sessions**
 - Session IDs are `generation << 16 | slot`, so a stale ID never reaches a reused slot.
@@ -106,6 +108,7 @@ while ($running) {
             Server::EVENT_PACKET => onPacket($session, $data),          // one encoded game packet
             Server::EVENT_DISCONNECT => onDisconnect($session, $data),  // Server::REASON_*
             Server::EVENT_UNRELIABLE => onUnreliable($session, $data),  // a raw unreliable message, with "unreliable_events"
+            Server::EVENT_RECEIPT => onReceipt($session, $data),        // the highest receipt ID whose sends left the send buffer
         };
     }
 }
@@ -119,6 +122,8 @@ $server->send($session, $encoded);
 $server->sendBatch($session, [$encodedA, $encodedB]);
 // Or a batch body as Bedrock frames it (varint length + packet, repeated), compressed on the network thread.
 $server->sendRawBatch($session, $batchBody, $offset = 0);
+// A receipt behind everything sent so far. EVENT_RECEIPT answers it, and every lower ID, once that data left the send buffer.
+$server->sendReceipt($session, ++$receiptId);
 // Unreliable channel: one message, sent as it is.
 $server->sendUnreliable($session, $payload);
 

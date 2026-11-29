@@ -23,6 +23,7 @@ namespace Bedwire {
         public const int EVENT_PACKET = 3;
         public const int EVENT_LOGIN = 4;
         public const int EVENT_UNRELIABLE = 5;
+        public const int EVENT_RECEIPT = 6;
 
         public const int REASON_REMOTE = 0;
         public const int REASON_SERVER = 1;
@@ -55,6 +56,13 @@ namespace Bedwire {
         public function sendRawBatch(int $session, string $batch, int $offset = 0): bool {}
 
         public function sendUnreliable(int $session, string $payload): bool {}
+
+        /**
+         * Queues a receipt behind everything already sent to the session. EVENT_RECEIPT reports it once those sends
+         * have left the send buffer, so a sender that waits for receipts never overloads a slow client. IDs must
+         * increase per session, and one event answers every receipt up to its ID.
+         */
+        public function sendReceipt(int $session, int $receipt): bool {}
 
         public function eventSignal(): int {}
 

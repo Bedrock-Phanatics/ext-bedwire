@@ -7,9 +7,11 @@ const Ring = @import("ring.zig").Ring;
 const signal_mod = @import("signal.zig");
 const Worker = @import("worker.zig").Worker;
 
-pub const Event = enum(u32) { connect = 1, disconnect, packet, login, unreliable };
-pub const Command = enum(u32) { send = 1, disconnect, accept_login, send_unreliable };
+pub const Event = enum(u32) { connect = 1, disconnect, packet, login, unreliable, receipt };
+pub const Command = enum(u32) { send = 1, disconnect, accept_login, send_unreliable, receipt };
 pub const Reason = enum(u8) { remote, server, protocol, overload, shutdown, authentication, timeout };
+/// What tripped an `overload` disconnect, counted separately so operators can tell a slow reader from a flood.
+pub const Overload = enum { send_buffer, packet_rate, byte_rate, event_queue };
 
 pub const max_sessions_limit = 1 << 16;
 pub const max_frame_bytes = 4 * 1024 * 1024;
@@ -103,6 +105,12 @@ pub const Statistics = struct {
     native_logins: u64 = 0,
     login_fallbacks: u64 = 0,
     overload_disconnects: u64 = 0,
+    /// The peer stopped reading until `send_buffer_bytes` of reliable data was waiting for it.
+    overload_send_buffer: u64 = 0,
+    overload_packet_rate: u64 = 0,
+    overload_byte_rate: u64 = 0,
+    /// PHP fell so far behind that the event ring couldn't take a session's packets.
+    overload_event_queue: u64 = 0,
     protocol_disconnects: u64 = 0,
     authentication_failures: u64 = 0,
     timeouts: u64 = 0,
@@ -197,6 +205,8 @@ pub const Delivered = union(Event) {
     packet: struct { session: u64, bytes: []const u8 },
     login: struct { session: u64, name: []const u8, uuid: []const u8, xuid: []const u8, client_key: []const u8 },
     unreliable: struct { session: u64, bytes: []const u8 },
+    /// Everything sent before receipt `id`, and every earlier receipt, has left the session's send buffer.
+    receipt: struct { session: u64, id: u64 },
 };
 
 pub const SendError = error{ Closed, Backpressure, TooLarge, TooManyPackets, EmptyBatch };
@@ -440,6 +450,15 @@ pub const Host = struct {
         return self.sessionCommand(.send_unreliable, session, payload);
     }
 
+    /// Queues a receipt behind everything already sent to the session. Its event arrives once those sends have left
+    /// the send buffer for the network, so a sender that waits for receipts never fills it. Receipt IDs must increase
+    /// per session; one event may answer several receipts, and stands for every ID up to its own.
+    pub fn sendReceipt(self: *Host, session: u64, id: u64) SendError!void {
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, id, .little);
+        return self.sessionCommand(.receipt, session, &bytes);
+    }
+
     pub fn disconnect(self: *Host, session: u64) SendError!void {
         return self.sessionCommand(.disconnect, session, &.{});
     }
@@ -458,6 +477,7 @@ pub const Host = struct {
             .packet => .{ .packet = .{ .session = session, .bytes = bytes[8..] } },
             .unreliable => .{ .unreliable = .{ .session = session, .bytes = bytes[8..] } },
             .disconnect => .{ .disconnect = .{ .session = session, .reason = @fromBackingInt(bytes[8]) } },
+            .receipt => .{ .receipt = .{ .session = session, .id = std.mem.readInt(u64, bytes[8..16], .little) } },
             .connect => blk: {
                 const address_len = std.mem.readInt(u16, bytes[8..10], .little);
                 const identity_len = bytes[10];

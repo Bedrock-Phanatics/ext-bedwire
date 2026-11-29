@@ -218,6 +218,171 @@ test "a stalled event consumer throttles peers instead of dropping packets" {
 }
 
 // A long statistics interval keeps the periodic sweep away, so every session below is served from its ready mark.
+/// One sequence-numbered packet of incompressible bytes.
+fn numbered(storage: []u8, body: []u8, seq: u32) []const u8 {
+    var prng = std.Random.DefaultPrng.init(seq);
+    prng.random().bytes(body);
+    std.mem.writeInt(u32, body[0..4], seq, .little);
+    return packets.raw(storage, packets.text, body);
+}
+
+/// Retries a full command ring, pumping the client meanwhile when there is one.
+fn sendPatiently(host: *native.Host, session: u64, packet: []const u8, reader: ?*support.Client) !void {
+    while (true) {
+        host.send(session, &.{packet}) catch |err| switch (err) {
+            error.Backpressure => {
+                if (reader) |client| client.pump(1) else try host.io().sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
+}
+
+fn receiptPatiently(host: *native.Host, session: u64, id: u64) !void {
+    while (true) {
+        host.sendReceipt(session, id) catch |err| switch (err) {
+            error.Backpressure => {
+                try host.io().sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
+}
+
+/// Takes the receipts already delivered, checking each answers a later ID than the one before.
+fn takeReceipts(host: *native.Host, session: u64, last: *u64) !void {
+    while (host.nextEvent()) |event| {
+        host.releaseEvents();
+        switch (event) {
+            .receipt => |receipt| {
+                try testing.expectEqual(session, receipt.session);
+                try testing.expect(receipt.id > last.*);
+                last.* = receipt.id;
+            },
+            .disconnect => return error.Disconnected,
+            else => return error.UnexpectedEvent,
+        }
+    }
+    host.releaseEvents();
+}
+
+/// Checks the next packets the client got are numbered from `next.*` on, then frees them.
+fn checkNumbered(client: *support.Client, next: *u32) !void {
+    for (client.received.items) |packet| {
+        try testing.expectEqual(next.*, std.mem.readInt(u32, packet[1..5], .little));
+        next.* += 1;
+    }
+    client.clear();
+}
+
+test "receipts wait for a reader that stops reading and follow its progress once it reads" {
+    const host = try start(.{ .send_buffer_bytes = 32 * 1024 * 1024, .command_queue_bytes = 4 * 1024 * 1024 });
+    defer host.destroy();
+    const joined = try support.join(host, .none);
+    const client = joined.client;
+    defer client.destroy();
+
+    const count = 384;
+    const body = try gpa.alloc(u8, 48 * 1024);
+    defer gpa.free(body);
+    const storage = try gpa.alloc(u8, body.len + 8);
+    defer gpa.free(storage);
+    for (0..count) |i| {
+        try sendPatiently(host, joined.session, numbered(storage, body, @intCast(i)), null);
+        try receiptPatiently(host, joined.session, i + 1);
+    }
+
+    // 18 MiB is far more than the client's receive queue and SCTP's windows take while it doesn't read.
+    var last: u64 = 0;
+    try host.io().sleep(.fromMilliseconds(300), .awake);
+    try takeReceipts(host, joined.session, &last);
+    try testing.expect(last < count);
+    try testing.expectEqual(@as(u64, 0), host.statistics().overload_disconnects);
+
+    var next: u32 = 0;
+    const deadline = support.Deadline.in(host.io(), 20_000);
+    while (last < count or next < count) {
+        if (deadline.expired()) return error.Timeout;
+        client.pump(2);
+        try checkNumbered(client, &next);
+        try takeReceipts(host, joined.session, &last);
+    }
+    try testing.expectEqual(@as(u32, count), next);
+}
+
+test "a sender that waits for receipts never overloads a slow reader" {
+    const host = try start(.{ .send_buffer_bytes = 512 * 1024 });
+    defer host.destroy();
+    const joined = try support.join(host, .none);
+    const client = joined.client;
+    defer client.destroy();
+
+    const count = 256;
+    const window = 256 * 1024;
+    var body: [32 * 1024]u8 = undefined;
+    var storage: [body.len + 8]u8 = undefined;
+    var sent: u64 = 0;
+    var answered: u64 = 0;
+    var next: u32 = 0;
+    const deadline = support.Deadline.in(host.io(), 30_000);
+    while (next < count) {
+        if (deadline.expired()) return error.Timeout;
+        while (sent < count and (sent - answered) * body.len < window) {
+            try sendPatiently(host, joined.session, numbered(&storage, &body, @intCast(sent)), client);
+            sent += 1;
+            try receiptPatiently(host, joined.session, sent);
+        }
+        // The reader only catches up every few milliseconds.
+        try host.io().sleep(.fromMilliseconds(3), .awake);
+        client.pump(0);
+        try checkNumbered(client, &next);
+        try takeReceipts(host, joined.session, &answered);
+    }
+    try testing.expectEqual(@as(u64, 0), host.statistics().overload_disconnects);
+}
+
+test "a reader that stops reading is disconnected for its send buffer, and counted as such" {
+    const host = try start(.{ .send_buffer_bytes = 512 * 1024 });
+    defer host.destroy();
+    const joined = try support.join(host, .none);
+    defer joined.client.destroy();
+
+    var body: [32 * 1024]u8 = undefined;
+    var storage: [body.len + 8]u8 = undefined;
+    for (0..512) |i| {
+        if (!host.isLive(joined.session)) break;
+        sendPatiently(host, joined.session, numbered(&storage, &body, @intCast(i)), null) catch |err| switch (err) {
+            error.Closed => break,
+            else => return err,
+        };
+    }
+    try support.expectDisconnect(host, joined.session, .overload);
+    const stats = host.statistics();
+    try testing.expectEqual(@as(u64, 1), stats.overload_disconnects);
+    try testing.expectEqual(@as(u64, 1), stats.overload_send_buffer);
+    try testing.expectEqual(@as(u64, 0), stats.overload_packet_rate + stats.overload_byte_rate + stats.overload_event_queue);
+}
+
+test "a receipt with nothing ahead of it is answered at once" {
+    const host = try start(.{});
+    defer host.destroy();
+    const joined = try support.join(host, .none);
+    defer joined.client.destroy();
+    try host.sendReceipt(joined.session, 1);
+    var last: u64 = 0;
+    const deadline = support.Deadline.in(host.io(), 5000);
+    while (last == 0) {
+        if (deadline.expired()) return error.Timeout;
+        joined.client.pump(2);
+        try takeReceipts(host, joined.session, &last);
+    }
+    try testing.expectEqual(@as(u64, 1), last);
+}
+
 test "sessions are served on arrival without the periodic sweep" {
     const host = try start(.{ .stats_interval_ms = 60_000, .packet_rate = 0, .byte_rate = 0, .max_batch_bytes = 2 * 1024 * 1024, .event_queue_bytes = 8 * 1024 * 1024, .command_queue_bytes = 8 * 1024 * 1024 });
     defer host.destroy();

@@ -56,6 +56,7 @@ attempt(fn() => $server->sendRawBatch(1, "	"));
 attempt(fn() => $server->sendRawBatch(1, ""));
 attempt(fn() => $server->sendRawBatch(1, "	", 3));
 attempt(fn() => $server->sendUnreliable(1, str_repeat("a", 70000)));
+attempt(fn() => $server->sendReceipt(1, -1));
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["ice_servers" => "stun:x"] + OPTIONS));
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["ice_servers" => [""]] + OPTIONS));
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["ice_servers" => ["stun:example.com\0:3478"]] + OPTIONS));
@@ -122,6 +123,7 @@ ValueError: Bedwire\Server::sendRawBatch(): Argument #2 ($batch) is not a batch 
 ValueError: Bedwire\Server::sendRawBatch(): Argument #2 ($batch) must not be empty
 ValueError: Bedwire\Server::sendRawBatch(): Argument #3 ($offset) is past the end of the batch
 ValueError: Bedwire\Server::sendUnreliable(): Argument #2 ($payload) exceeds the maximum batch size
+ValueError: Bedwire\Server::sendReceipt(): Argument #2 ($receipt) must not be negative
 TypeError: Bedwire\Server::__construct(): Argument #3 ($options) option "ice_servers" must be a list of strings
 ValueError: Bedwire\Server::__construct(): Argument #3 ($options) option "ice_servers" has an empty or invalid entry
 ValueError: Bedwire\Server::__construct(): Argument #3 ($options) option "ice_servers" has an empty or invalid entry

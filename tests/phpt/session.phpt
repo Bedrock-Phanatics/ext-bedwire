@@ -24,6 +24,7 @@ $connects = [];
 $disconnects = [];
 $steps = [];
 $echoed = 0;
+$receipts = [];
 $deadline = microtime(true) + 30;
 while ((count($disconnects) < 3 || count($connects) < 3) && microtime(true) < $deadline) {
     $events = $server->poll(1024, 10);
@@ -31,6 +32,8 @@ while ((count($disconnects) < 3 || count($connects) < 3) && microtime(true) < $d
         [$kind, $session, $data] = [$events[$i], $events[$i + 1], $events[$i + 2]];
         if ($kind === Server::EVENT_CONNECT) {
             $connects[$session] = $data;
+        } elseif ($kind === Server::EVENT_RECEIPT) {
+            $receipts[$session] = $data;
         } elseif ($kind === Server::EVENT_DISCONNECT) {
             $disconnects[$session] = $data;
         } elseif ($kind === Server::EVENT_PACKET) {
@@ -50,7 +53,7 @@ while ((count($disconnects) < 3 || count($connects) < 3) && microtime(true) < $d
                     packet(7, str_repeat("\0", 9)),
                 ]),
                 // StartGame only needs the player's unique and runtime IDs here, then PlayStatus spawn.
-                2 => $server->sendBatch($session, [packet(11, "\x02\x01"), packet(2, pack("N", 3))]),
+                2 => $server->sendBatch($session, [packet(11, "\x02\x01"), packet(2, pack("N", 3))]) && $server->sendReceipt($session, 7),
                 default => null,
             };
         }
@@ -65,6 +68,7 @@ foreach ($connects as $session => [$address, $networkId, $identity]) {
     break;
 }
 var_dump(array_unique(array_values($disconnects)) === [Server::REASON_REMOTE]);
+var_dump(count($receipts), array_unique(array_values($receipts)) === [7]);
 var_dump($summary["sent"] > 0, $summary["received"] === $summary["sent"], $echoed === $summary["sent"]);
 $stats = $server->getStatistics();
 var_dump($stats["sessions"], $stats["packets_received"] >= $echoed + 12, $stats["protocol_disconnects"]);
@@ -76,6 +80,8 @@ int(3)
 bool(true)
 bool(true)
 NULL
+bool(true)
+int(3)
 bool(true)
 bool(true)
 bool(true)
