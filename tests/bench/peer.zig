@@ -20,7 +20,8 @@ pub fn nowNs(io: std.Io) u64 {
 pub fn clientPool(allocator: std.mem.Allocator) !bedwire.BufferPool {
     return bedwire.BufferPool.init(allocator, .{
         .max_frame_bytes = 4 * 1024 * 1024,
-        .max_batch_bytes = 1024 * 1024,
+        // Servers merge queued sends, so one batch can carry several 256 KiB pack chunks.
+        .max_batch_bytes = 16 * 1024 * 1024,
         .max_packet_bytes = 1024 * 1024,
     }, .{ .rx_slots = 1, .tx_slots = 1 });
 }

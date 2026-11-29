@@ -1,7 +1,10 @@
 //! Joins a server like an offline vanilla client: `join <port> <name> [seconds] [record]`.
 //! It logs in with a self-signed identity, accepts the packs, spawns, stays for the given time and prints one JSON line.
 //! With a record file it also writes every server packet as `<id> <hex>`. BEDWIRE_PROTOCOL and BEDWIRE_MINECRAFT_VERSION
-//! set the version it announces.
+//! set the version it announces. BEDWIRE_PACK (`<uuid>_<version>`) downloads that pack, keeping
+//! BEDWIRE_PACK_WINDOW (16) chunk requests outstanding, within PocketMine's 2 packets a tick after a burst of 200,
+//! and checking its hash, BEDWIRE_READ_RATE caps how many bytes a second it reads, like a slow link, and
+//! BEDWIRE_TIMEOUT is how many seconds it may take to spawn (30).
 const std = @import("std");
 const bedwire = @import("bedwire");
 const peer_mod = @import("peer.zig");
@@ -31,6 +34,8 @@ pub fn main(init: std.process.Init) !void {
 
     const protocol_version = if (init.environ_map.get("BEDWIRE_PROTOCOL")) |text| try std.fmt.parseInt(i32, text, 10) else peer_mod.protocol_version;
     const minecraft_version = init.environ_map.get("BEDWIRE_MINECRAFT_VERSION") orelse peer_mod.minecraft_version;
+    const read_rate = if (init.environ_map.get("BEDWIRE_READ_RATE")) |text| try std.fmt.parseInt(u64, text, 10) else 0;
+    const timeout_s = if (init.environ_map.get("BEDWIRE_TIMEOUT")) |text| try std.fmt.parseInt(u64, text, 10) else 30;
 
     var storage: [512]u8 = undefined;
     try peer.send(&.{try control.encode(&storage, control.RequestNetworkSettings{ .protocol_version = protocol_version })});
@@ -41,8 +46,10 @@ pub fn main(init: std.process.Init) !void {
         .protocol_version = protocol_version,
         .minecraft_version = minecraft_version,
         .record = if (record_writer) |*writer| &writer.interface else null,
+        .pack = init.environ_map.get("BEDWIRE_PACK"),
+        .window = if (init.environ_map.get("BEDWIRE_PACK_WINDOW")) |text| try std.fmt.parseInt(u32, text, 10) else 16,
     };
-    const deadline = start + 30 * std.time.ns_per_s;
+    const deadline = start + timeout_s * std.time.ns_per_s;
     var stay_until: ?u64 = null;
     while (true) {
         const now = peer_mod.nowNs(io);
@@ -53,19 +60,25 @@ pub fn main(init: std.process.Init) !void {
         } else if (now > deadline) return fail("timed out in state {t}", .{peer.session.state});
 
         const token = peer.connection.prepareWait();
-        while (peer.connection.poll() catch return fail("connection closed in state {t}", .{peer.session.state})) |event| {
+        // A reader past its rate leaves messages queued, so NetherNet holds the server back as a slow link would.
+        const allowed = if (read_rate == 0) std.math.maxInt(u64) else (now - start) / std.time.ns_per_ms * read_rate / 1000;
+        while (join.received < allowed) {
+            const event = (peer.connection.poll() catch return fail("connection closed in state {t}", .{peer.session.state})) orelse break;
             if (event == .message) try join.deliver(event.message.data);
         }
+        try join.requestMore();
         peer.connection.peer.wakeup.wait(io, token, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }) catch {};
     }
 
     if (join.record) |writer| try writer.flush();
     var out: [256]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &.{});
-    try stdout.interface.writeAll(try std.fmt.bufPrint(&out, "{{\"spawn_ms\":{d:.1},\"packets\":{d},\"chunks\":{d}}}\n", .{
+    try stdout.interface.writeAll(try std.fmt.bufPrint(&out, "{{\"spawn_ms\":{d:.1},\"packets\":{d},\"chunks\":{d},\"pack_bytes\":{d},\"pack_ms\":{d:.1}}}\n", .{
         @as(f64, @floatFromInt(join.spawned_ns.? - start)) / 1e6,
         join.packets,
         join.chunks,
+        join.download.received,
+        if (join.download.finished_ns) |end| @as(f64, @floatFromInt(end - join.download.started_ns)) / 1e6 else 0,
     }));
 }
 
@@ -84,6 +97,25 @@ const Join = struct {
     chunks: usize = 0,
     spawned_ns: ?u64 = null,
     record: ?*std.Io.Writer = null,
+    pack: ?[]const u8 = null,
+    window: u32 = 16,
+    /// Payload bytes taken off the connection.
+    received: u64 = 0,
+    download: Download = .{},
+
+    const Download = struct {
+        size: u64 = 0,
+        chunks: u32 = 0,
+        next: u32 = 0,
+        requested: u32 = 0,
+        name: [64]u8 = undefined,
+        name_len: usize = 0,
+        received: u64 = 0,
+        hash: [32]u8 = undefined,
+        hasher: std.crypto.hash.sha2.Sha256 = .init(.{}),
+        started_ns: u64 = 0,
+        finished_ns: ?u64 = null,
+    };
 
     fn write(self: *Join, packet: anytype) !void {
         const writer = self.record orelse return;
@@ -91,6 +123,7 @@ const Join = struct {
     }
 
     fn deliver(self: *Join, payload: []const u8) !void {
+        self.received += payload.len;
         var batch = self.peer.session.ingest(payload) catch |err| return fail("rejected a server batch in state {t}: {t}", .{ self.peer.session.state, err });
         defer batch.deinit();
         var storage: [64]u8 = undefined;
@@ -116,7 +149,9 @@ const Join = struct {
                         else => return fail("login refused with status {d}", .{status}),
                     }
                 },
-                .resource_packs_info => try self.peer.send(&.{try control.encode(&storage, control.ResourcePackClientResponse{ .status = .downloading_finished, .text = "downloadingfinished" })}),
+                .resource_packs_info => if (self.pack) |pack| try self.requestPack(pack) else try self.finishPacks(),
+                .resource_pack_data_info => try self.requestChunks(try self.peer.session.decodeControl(control.ResourcePackDataInfo, packet)),
+                .resource_pack_chunk_data => try self.takeChunk(try self.peer.session.decodeControl(control.ResourcePackChunkData, packet)),
                 .resource_pack_stack => {
                     try self.peer.send(&.{try control.encode(&storage, control.ResourcePackClientResponse{ .status = .resource_pack_stack_finished, .text = "resourcepackstackfinished" })});
                     try self.peer.session.advance(.waiting_for_start_game);
@@ -131,6 +166,64 @@ const Join = struct {
                 else => {},
             }
         }
+    }
+
+    fn finishPacks(self: *Join) !void {
+        var storage: [64]u8 = undefined;
+        try self.peer.send(&.{try control.encode(&storage, control.ResourcePackClientResponse{ .status = .downloading_finished, .text = "downloadingfinished" })});
+    }
+
+    /// control.ResourcePackClientResponse writes no pack IDs, so this one is built by hand.
+    fn requestPack(self: *Join, pack: []const u8) !void {
+        var storage: [512]u8 = undefined;
+        var body: std.Io.Writer = .fixed(&storage);
+        try body.writeUleb128(@as(u32, 1));
+        try body.writeUleb128(@as(u32, "downloading".len));
+        try body.writeAll("downloading");
+        try body.writeUleb128(@as(u32, 1));
+        try body.writeUleb128(@as(u32, @intCast(pack.len)));
+        try body.writeAll(pack);
+        var packet: [600]u8 = undefined;
+        try self.peer.send(&.{peer_mod.raw(&packet, control.PacketKind.resource_pack_client_response.id(), body.buffered())});
+    }
+
+    fn requestChunks(self: *Join, info: control.ResourcePackDataInfo) !void {
+        if (info.file_hash.len != 32 or info.number_of_chunks == 0) return fail("unusable pack info", .{});
+        self.download = .{ .size = info.file_size, .chunks = info.number_of_chunks, .started_ns = peer_mod.nowNs(self.peer.io) };
+        @memcpy(&self.download.hash, info.file_hash);
+        if (info.resource_name.len > self.download.name.len) return fail("pack name too long", .{});
+        @memcpy(self.download.name[0..info.resource_name.len], info.resource_name);
+        self.download.name_len = info.resource_name.len;
+        try self.requestMore();
+    }
+
+    fn requestMore(self: *Join) !void {
+        const download = &self.download;
+        var storage: [32][128]u8 = undefined;
+        var requests: [32][]const u8 = undefined;
+        if (download.chunks == 0) return;
+        // Servers allow a burst of game packets and then a steady rate, which these requests stay under.
+        const budget = 190 + (peer_mod.nowNs(self.peer.io) - download.started_ns) * 38 / std.time.ns_per_s;
+        var count: usize = 0;
+        while (download.requested < download.chunks and download.requested < budget and download.requested - download.next < self.window and count < requests.len) : (count += 1) {
+            requests[count] = try control.encode(&storage[count], control.ResourcePackChunkRequest{ .resource_name = download.name[0..download.name_len], .chunk = @intCast(download.requested) });
+            download.requested += 1;
+        }
+        if (count != 0) try self.peer.send(requests[0..count]);
+    }
+
+    fn takeChunk(self: *Join, chunk: control.ResourcePackChunkData) !void {
+        const download = &self.download;
+        if (chunk.chunk_id != download.next) return fail("chunk {d} arrived while waiting for {d}", .{ chunk.chunk_id, download.next });
+        download.next += 1;
+        download.received += chunk.chunk_data.len;
+        download.hasher.update(chunk.chunk_data);
+        if (download.next < download.chunks) return self.requestMore();
+        var digest: [32]u8 = undefined;
+        download.hasher.final(&digest);
+        if (download.received != download.size or !std.mem.eql(u8, &digest, &download.hash)) return fail("pack arrived corrupted: {d} of {d} bytes", .{ download.received, download.size });
+        download.finished_ns = peer_mod.nowNs(self.peer.io);
+        try self.finishPacks();
     }
 
     fn sendLogin(self: *Join) !void {
