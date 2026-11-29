@@ -661,9 +661,14 @@ pub const Worker = struct {
     }
 
     fn pollReceipts(self: *Worker) void {
+        // Settling can only lower the count, so the slots seen with receipts end the scan once they are all found
+        var left = self.receipting;
         for (self.active[0..self.active_len]) |index| {
             const slot = &self.slots[index];
-            if (slot.phase == .open) self.settleReceipts(slot);
+            if (slot.receipts_len == 0) continue;
+            self.settleReceipts(slot);
+            left -= 1;
+            if (left == 0) return;
         }
     }
 
