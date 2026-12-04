@@ -13,8 +13,8 @@
             .hash = "bedwire-0.8.0-6vrYrWqSIQBQgDy9o-dfrnvgqexiGk7TTtn5c3oXSwjY",
         },
         .nethernet = .{
-            .url = "git+https://github.com/Bedrock-Phanatics/nethernet-zig#7ccbe169ff9137a60fdf58fdae079464736628a2",
-            .hash = "nethernet-1.12.1-dprTqG4wDQB-DuIXTlMXlQviZgyHL4q8XNeKltIiUTTe",
+            .url = "git+https://github.com/Bedrock-Phanatics/nethernet-zig#020549931f396f1fd4055bd46a293a5d28d32eb4",
+            .hash = "nethernet-1.14.0-dprTqMyPDgAH7KfU5_Qu3GpmS3FoC3_TP8visrIyhHVF",
         },
         .nbt = .{
             .url = "git+https://github.com/Bedrock-Phanatics/nbt-zig#26d021f59412b9ab366c09471c443a5b69d53570",
