@@ -86,23 +86,25 @@ const Lan = struct {
 };
 
 /// Decides which client identities signaling accepts: those Minecraft's keys signed, and self-signed ones
-/// whose key is configured as trusted, such as a proxy's.
+/// whose key is configured as trusted, such as a proxy's. With `only`, just the trusted ones.
 const Trust = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     authority: ?*Authority,
     keys: []const []const u8,
+    only: bool,
 
     /// Without authentication every client is accepted, and the identity digest still lets PHP recognise proxies.
     /// LAN offers are verified on the network thread, so they never wait on downloading Minecraft's keys.
     fn verifier(self: *Trust, comptime cached: bool) ?nethernet.sdp_identity.Verifier {
-        if (self.authority == null) return null;
+        if (self.authority == null and !self.only) return null;
         return .{ .context = self, .verify = if (cached) verifyCached else verify };
     }
 
     fn verify(context: ?*anyopaque, token: []const u8) anyerror!?nethernet.sdp_identity.Key {
         const self: *Trust = @ptrCast(@alignCast(context.?));
         if (try self.listed(token)) |key| return key;
+        if (self.only) return error.UntrustedIssuer;
         const authority = self.authority.?;
         return authority.verifier().verify(authority, token);
     }
@@ -110,6 +112,7 @@ const Trust = struct {
     fn verifyCached(context: ?*anyopaque, token: []const u8) anyerror!?nethernet.sdp_identity.Key {
         const self: *Trust = @ptrCast(@alignCast(context.?));
         if (try self.listed(token)) |key| return key;
+        if (self.only) return error.UntrustedIssuer;
         const authority = self.authority.?;
         return authority.cachedVerifier().verify(authority, token);
     }
@@ -219,7 +222,7 @@ pub const Worker = struct {
 
         const trust = try allocator.create(Trust);
         errdefer allocator.destroy(trust);
-        trust.* = .{ .allocator = allocator, .io = io, .authority = authority, .keys = config.trusted_identity_keys };
+        trust.* = .{ .allocator = allocator, .io = io, .authority = authority, .keys = config.trusted_identity_keys, .only = config.trusted_identities_only };
         const ice_servers = try allocator.alloc([*:0]const u8, config.ice_servers.len);
         errdefer allocator.free(ice_servers);
         for (ice_servers, config.ice_servers) |*pointer, server| pointer.* = server.ptr;

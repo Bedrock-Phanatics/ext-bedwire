@@ -79,6 +79,13 @@ attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["trusted_identity_keys" => [
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["trusted_identity_keys" => [substr($der, 0, -1)]] + OPTIONS));
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["trusted_identity_keys" => [$der . "\0"]] + OPTIONS));
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["trusted_identity_keys" => [substr($der, 0, 24) . str_repeat("\0", 96)]] + OPTIONS));
+attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["trusted_identities_only" => 1] + OPTIONS));
+attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["trusted_identities_only" => true] + OPTIONS));
+attempt(function () use ($der) {
+    $only = new Bedwire\Server("127.0.0.1", 0, ["trusted_identity_keys" => [$der], "trusted_identities_only" => true] + VERSION);
+    var_dump($only->isRunning());
+    $only->stop(0);
+});
 attempt(fn() => $server->setStatus(str_repeat("a", 300), "level", 10));
 attempt(fn() => $server->setStatus("name", "level", -1));
 attempt(fn() => $server->setStatus("name", "level", 10, 3));
@@ -143,6 +150,10 @@ ValueError: Bedwire\Server::__construct(): Argument #3 ($options) option "truste
 ValueError: Bedwire\Server::__construct(): Argument #3 ($options) option "trusted_identity_keys" must contain valid P-384 DER public keys
 ValueError: Bedwire\Server::__construct(): Argument #3 ($options) option "trusted_identity_keys" must contain valid P-384 DER public keys
 ValueError: Bedwire\Server::__construct(): Argument #3 ($options) option "trusted_identity_keys" must contain valid P-384 DER public keys
+TypeError: Bedwire\Server::__construct(): Argument #3 ($options) option "trusted_identities_only" must be bool
+ValueError: Bedwire\Server::__construct(): Argument #3 ($options) contains an out-of-range value
+bool(true)
+ok
 ValueError: Bedwire\Server::setStatus(): Argument #1 ($name) must be valid UTF-8 of at most 256 bytes
 ValueError: Bedwire\Server::setStatus(): Argument #3 ($maxPlayers) must not be negative
 ValueError: Bedwire\Server::setStatus(): Argument #4 ($gameType) must be between 0 and 2

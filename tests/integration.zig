@@ -706,6 +706,34 @@ test "authenticated signaling accepts a trusted proxy and rejects an unlisted id
     try testing.expectEqual(@as(?native.Delivered, null), host.nextEvent());
 }
 
+test "trusted identities only refuses every other identity at signaling" {
+    const proxy = nethernet.IdentityKeyPair.generate(std.testing.io);
+    const der = bedwire.crypto.spki.encode(proxy.public_key);
+    const keys = [_][]const u8{&der};
+    try testing.expectError(error.InvalidConfig, start(.{ .trusted_identities_only = true }));
+    // Without authentication an unlisted identity would otherwise be accepted
+    const host = try start(.{ .authentication = false, .trusted_identity_keys = &keys, .trusted_identities_only = true });
+    defer host.destroy();
+    const now = std.Io.Clock.real.now(host.io()).toSeconds();
+
+    try testing.expectError(error.Forbidden, support.Client.connectWith(host.io(), host.local_address.getPort(), support.Client.options));
+    const unlisted = nethernet.IdentityKeyPair.generate(std.testing.io);
+    const unlisted_token = try nethernet.identity.serverToken(gpa, unlisted, now);
+    defer gpa.free(unlisted_token);
+    var options = support.Client.options;
+    options.allow_anonymous = false;
+    options.identity = .{ .key = unlisted, .token = unlisted_token };
+    try testing.expectError(error.Forbidden, support.Client.connectWith(host.io(), host.local_address.getPort(), options));
+    try testing.expectEqual(@as(?native.Delivered, null), host.nextEvent());
+
+    const token = try nethernet.identity.serverToken(gpa, proxy, now);
+    defer gpa.free(token);
+    options.identity = .{ .key = proxy, .token = token };
+    const client = try support.Client.connectWith(host.io(), host.local_address.getPort(), options);
+    defer client.destroy();
+    _ = try support.expectConnect(host);
+}
+
 test "sends queued before stop go out before the sessions close" {
     const host = try start(.{ .command_queue_bytes = 4 * 1024 * 1024, .packet_rate = 0 });
     defer host.destroy();

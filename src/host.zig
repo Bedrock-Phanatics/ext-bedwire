@@ -67,6 +67,9 @@ pub const Config = struct {
     bind_address: ?[:0]const u8 = null,
     /// DER public keys, such as those of trusted proxies, whose self-signed identities are accepted at signaling.
     trusted_identity_keys: []const []const u8 = &.{},
+    /// Refuse every identity at signaling except those in `trusted_identity_keys`, so a server reached only
+    /// through its proxies never negotiates with anyone else.
+    trusted_identities_only: bool = false,
     /// Deliver messages from the unreliable channel as events instead of dropping them.
     unreliable_events: bool = false,
 
@@ -86,6 +89,7 @@ pub const Config = struct {
         for (self.ice_servers) |server| if (server.len == 0 or server.len > 512) return error.InvalidConfig;
         _ = nethernet.advertise.Addresses.parse(self.advertise_addresses) catch return error.InvalidConfig;
         for (self.trusted_identity_keys) |key| _ = bedwire.crypto.spki.decode(key) catch return error.InvalidTrustedIdentityKey;
+        if (self.trusted_identities_only and self.trusted_identity_keys.len == 0) return error.InvalidConfig;
         if (self.bind_address) |address| if (address.len == 0 or address.len > 64) return error.InvalidConfig;
         const reserve = @as(usize, self.max_sessions) * Worker.obligation_bytes;
         if (reserve > self.event_queue_bytes / 4) return error.InvalidConfig;

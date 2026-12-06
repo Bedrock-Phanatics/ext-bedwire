@@ -79,7 +79,7 @@ Bedwire\Nbt runs on the calling PHP thread with no network involved.
 - Vanilla NetherNet framing is used: no `0xfe` batch header, and no Bedrock encryption on top of DTLS.
 
 **Authentication**
-- With `authentication` on (the default), nethernet verifies each client's identity token at signaling against Microsoft's keys. Self-signed identities whose key is listed in `trusted_identity_keys` (your proxies) are accepted too.
+- With `authentication` on (the default), nethernet verifies each client's identity token at signaling against Microsoft's keys. Self-signed identities whose key is listed in `trusted_identity_keys` (your proxies) are accepted too. With `trusted_identities_only`, only those are, so a server behind proxies never negotiates with anyone else.
 - The worker then verifies Microsoft-signed Login tokens natively and reports a verified `EVENT_LOGIN` before the Login packet itself.
 - Any other login (offline, proxy-signed, or one the native check rejects) still reaches PHP. PHP verifies it and calls `acceptLogin()`, and the session cannot leave the login stage before one of the two happens.
 
@@ -164,6 +164,7 @@ $server->stop(2000);
 | `advertise_addresses` | none | Public IP literals offered as ICE candidates on the WebRTC socket's own port, for a server behind a 1:1 NAT, port forward or container. Forward the same external UDP ports as `port_range_begin`..`port_range_end` |
 | `bind_address` | any | Local address WebRTC binds its UDP sockets to |
 | `trusted_identity_keys` | none | DER public keys whose self-signed identities pass authenticated signaling (proxies) |
+| `trusted_identities_only` | `false` | Refuse every other identity at signaling, before any WebRTC negotiation; requires `trusted_identity_keys` |
 | `unreliable_events` | false | Deliver unreliable-channel messages as `EVENT_UNRELIABLE` instead of dropping them |
 | `stats_interval_ms` | 1000 | Timer for statistics, login timeouts and the LAN advertisement |
 
