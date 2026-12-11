@@ -3,8 +3,8 @@ const bedwire = @import("bedwire");
 
 const control = bedwire.control;
 
-pub const protocol_version: u32 = 2225;
-pub const minecraft_version = "1.26.60";
+pub const protocol_version: u32 = 2259;
+pub const minecraft_version = "1.26.70";
 /// Text, which Bedwire treats as opaque gameplay.
 pub const text: u10 = 9;
 
@@ -33,14 +33,14 @@ pub fn login(storage: []u8) []const u8 {
 }
 
 pub fn networkSettings(storage: []u8, algorithm: Compression, threshold: u16) []const u8 {
-    return encode(storage, control.NetworkSettings{ .compression_threshold = threshold, .compression_algorithm = algorithm });
+    return encode(storage, control.NetworkSettings{ .compression_threshold = threshold, .compression_algorithm = algorithm, .recovery_profile = .fast });
 }
 
 pub fn playStatus(storage: []u8) []const u8 {
     return encode(storage, control.PlayStatus{ .status = control.PlayStatus.login_success });
 }
 
-/// An empty 1.26.60 pack offer, which Bedwire passes through undecoded.
+/// An empty pack offer, which Bedwire passes through undecoded.
 pub fn resourcePacksInfo(storage: []u8) []const u8 {
     return raw(storage, id(.resource_packs_info), &@as([22]u8, @splat(0)));
 }

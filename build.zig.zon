@@ -1,6 +1,6 @@
 .{
     .name = .ext_bedwire,
-    .version = "0.5.10",
+    .version = "0.5.11",
     .fingerprint = 0x374ec9c8fdc6c9c6,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
@@ -9,8 +9,8 @@
             .hash = "phpz-0.0.0-D3BhOA2wFQDjzXMVqZDonjuSSt89tqNJiLJKz2UIugAr",
         },
         .bedwire = .{
-            .url = "https://codeload.github.com/Bedrock-Phanatics/bedwire/tar.gz/2ed2bcad814b792378f83ad8e116e36611c0bd67",
-            .hash = "bedwire-0.8.0-6vrYrWqSIQBQgDy9o-dfrnvgqexiGk7TTtn5c3oXSwjY",
+            .url = "https://codeload.github.com/Bedrock-Phanatics/bedwire/tar.gz/3d80bac940d4ef3e8d72bb34ee84155409977105",
+            .hash = "bedwire-0.10.0-6vrYrdqwIQCfhnWEq7sZNLrtr_Ja0Q1r8LFkIV2FIiex",
         },
         .nethernet = .{
             .url = "git+https://github.com/Bedrock-Phanatics/nethernet-zig#020549931f396f1fd4055bd46a293a5d28d32eb4",

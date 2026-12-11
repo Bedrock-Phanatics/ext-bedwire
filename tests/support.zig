@@ -151,7 +151,11 @@ pub const Client = struct {
             .session = undefined,
             .key = Ecdsa.KeyPair.generate(io),
         };
-        self.session = try bedwire.Session.init(.client, .{ .pool = &self.pool, .policy = .{ .encryption = .disabled, .batch_header = false } });
+        self.session = try bedwire.Session.init(.client, .{
+            .pool = &self.pool,
+            .protocol_version = packets.protocol_version,
+            .policy = .{ .encryption = .disabled, .batch_header = false },
+        });
         connection.peer.subscribe(&self.wakeup);
         return self;
     }
