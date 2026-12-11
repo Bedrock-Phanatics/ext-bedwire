@@ -9,8 +9,8 @@
             .hash = "phpz-0.0.0-D3BhOA2wFQDjzXMVqZDonjuSSt89tqNJiLJKz2UIugAr",
         },
         .bedwire = .{
-            .url = "https://codeload.github.com/Bedrock-Phanatics/bedwire/tar.gz/3d80bac940d4ef3e8d72bb34ee84155409977105",
-            .hash = "bedwire-0.10.0-6vrYrdqwIQCfhnWEq7sZNLrtr_Ja0Q1r8LFkIV2FIiex",
+            .url = "https://codeload.github.com/Bedrock-Phanatics/bedwire/tar.gz/1348ecf57c5503aaab43a8f1975d40bae6cb8240",
+            .hash = "bedwire-0.10.0-6vrYrbKyIQAiWOwbTRQ0ELxl7zQl6of8EwWQOzsqZ7z9",
         },
         .nethernet = .{
             .url = "git+https://github.com/Bedrock-Phanatics/nethernet-zig#020549931f396f1fd4055bd46a293a5d28d32eb4",
