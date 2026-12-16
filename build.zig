@@ -25,7 +25,9 @@ pub fn build(b: *std.Build) void {
         b.graph.environ_map.get("NETHERNET_NATIVE_PREFIX") orelse ".deps/native";
 
     const libdeflate = b.option(bool, "libdeflate", "Compress session batches with libdeflate rather than std's deflate") orelse true;
-    const imports = nativeImports(b, target, optimize, native_prefix, libdeflate, libc_file);
+    const local = b.option(bool, "local-nethernet", "Use the sibling nethernet-zig checkout") orelse false;
+    const dep = if (local) "nethernet_local" else "nethernet";
+    const imports = nativeImports(b, target, optimize, dep, native_prefix, libdeflate, libc_file) orelse return;
     const native = b.createModule(.{
         .root_source_file = b.path("src/native.zig"),
         .target = target,
@@ -63,12 +65,19 @@ pub fn build(b: *std.Build) void {
     extension_info.addOption([:0]const u8, "name", extension_name);
     extension_info.addOption([:0]const u8, "version", package.version);
     extension.root_module.addOptions("extension_info", extension_info);
+    // A PHP process can also load Iris with its own, differently configured Mbed TLS.
+    if (local and target.result.ofmt == .elf) {
+        // Zig's native ELF linker ignores symbol visibility in a version script.
+        extension.use_llvm = true;
+        extension.use_lld = true;
+        extension.setVersionScript(b.path("src/bedwire.map"));
+    }
 
     const filename = if (target.result.os.tag == .windows) "php_" ++ extension_name ++ ".dll" else extension_name ++ ".so";
     const install = b.addInstallFileWithDir(extension.getEmittedBin(), .{ .custom = "modules" }, filename);
     b.getInstallStep().dependOn(&install.step);
     const binary = extension.getEmittedBin();
-    const library_path = b.pathJoin(&.{ native_prefix, if (target.result.os.tag == .windows) "bin" else "lib" });
+    const library_path = if (local) null else b.pathJoin(&.{ native_prefix, if (target.result.os.tag == .windows) "bin" else "lib" });
 
     const options = b.addOptions();
     options.addOption(usize, "stress_rounds", stress_rounds);
@@ -98,7 +107,7 @@ pub fn build(b: *std.Build) void {
     addLibraryPath(b, phpt, target, library_path);
     b.step("phpt", "Run PHPT tests against the built extension").dependOn(&phpt.step);
 
-    const bench_imports = nativeImports(b, target, .ReleaseFast, native_prefix, libdeflate, libc_file);
+    const bench_imports = nativeImports(b, target, .ReleaseFast, dep, native_prefix, libdeflate, libc_file) orelse return;
     const bench_native = b.createModule(.{
         .root_source_file = b.path("src/native.zig"),
         .target = target,
@@ -146,17 +155,19 @@ pub fn build(b: *std.Build) void {
     b.step("bench-php", "Run PHP boundary and end-to-end benchmarks").dependOn(&php_bench.step);
 }
 
-fn nativeImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, native_prefix: []const u8, libdeflate: bool, libc_file: ?[]const u8) [3]std.Build.Module.Import {
+fn nativeImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, dep: []const u8, native_prefix: []const u8, libdeflate: bool, libc_file: ?[]const u8) ?[3]std.Build.Module.Import {
     const args = .{ .target = target, .optimize = optimize };
+    const nethernet = b.lazyDependency(dep, .{ .target = target, .optimize = optimize, .@"native-prefix" = native_prefix }) orelse return null;
     return .{
         .{ .name = "bedwire", .module = b.dependency("bedwire", .{ .target = target, .optimize = optimize, .libdeflate = libdeflate, .@"libc-file" = libc_file }).module("bedwire") },
-        .{ .name = "nethernet", .module = b.dependency("nethernet", .{ .target = target, .optimize = optimize, .@"native-prefix" = native_prefix }).module("nethernet") },
+        .{ .name = "nethernet", .module = nethernet.module("nethernet") },
         .{ .name = "nbt", .module = b.dependency("nbt", args).module("nbt") },
     };
 }
 
 /// libdatachannel is a shared library, so anything that loads the extension needs it on the search path.
-fn addLibraryPath(b: *std.Build, run: *std.Build.Step.Run, target: std.Build.ResolvedTarget, path: []const u8) void {
+fn addLibraryPath(b: *std.Build, run: *std.Build.Step.Run, target: std.Build.ResolvedTarget, library_path: ?[]const u8) void {
+    const path = library_path orelse return;
     const name = if (target.result.os.tag == .windows) "PATH" else "LD_LIBRARY_PATH";
     const separator = if (target.result.os.tag == .windows) ";" else ":";
     const current = b.graph.environ_map.get(name);

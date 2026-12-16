@@ -1,0 +1,6 @@
+{
+    local:
+        mbedtls_*;
+        psa_*;
+        rtc_mbedtls_*;
+};

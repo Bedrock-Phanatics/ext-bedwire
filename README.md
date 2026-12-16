@@ -16,7 +16,12 @@ Gameplay, players, events, plugins and packet encoding and decoding stay in PHP:
   - Pass its install prefix with `-Dnative-prefix=...`, or set `NETHERNET_NATIVE_PREFIX`.
   - The extension links it as a shared library, so `libdatachannel.so` or `libdatachannel.dll` must be on the loader path at runtime.
 
-All dependencies are pinned in `build.zig.zon`.
+Release builds use the versions pinned in `build.zig.zon`. To test the native RTC transport, place matching `nethernet-zig` and `rtc-zig` checkouts alongside ext-bedwire. Pass `-Dlocal-nethernet=true` to each build or test command. This mode skips libdatachannel setup and needs no native prefix or shared transport library.
+
+```sh
+zig build test -Dlocal-nethernet=true
+zig build phpt -Dlocal-nethernet=true -Dphp-include-dir="$(php-config --include-dir)"
+```
 
 ## Build
 
