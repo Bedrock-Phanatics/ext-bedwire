@@ -44,11 +44,13 @@ test "snappy and uncompressed sessions work through the worker" {
     defer host.destroy();
     for ([_]packets.Compression{ .snappy, .none }) |algorithm| {
         const joined = try support.join(host, algorithm);
-        var a: [64]u8 = undefined;
-        const text = packets.raw(&a, packets.text, "compressed");
-        try host.send(joined.session, &.{text});
-        try testing.expectEqualSlices(u8, text, (try joined.client.expectPackets(1, 5000))[0]);
-        joined.client.destroy();
+        {
+            defer joined.client.destroy();
+            var a: [64]u8 = undefined;
+            const text = packets.raw(&a, packets.text, "compressed");
+            try host.send(joined.session, &.{text});
+            try testing.expectEqualSlices(u8, text, (try joined.client.expectPackets(1, 5000))[0]);
+        }
         try support.expectDisconnect(host, joined.session, .remote);
     }
 }
@@ -75,9 +77,11 @@ test "stale session IDs never reach a reused slot" {
     const host = try start(.{ .max_sessions = 1 });
     defer host.destroy();
     const first = try support.join(host, .none);
-    try host.disconnect(first.session);
-    try support.expectDisconnect(host, first.session, .server);
-    first.client.destroy();
+    {
+        defer first.client.destroy();
+        try host.disconnect(first.session);
+        try support.expectDisconnect(host, first.session, .server);
+    }
 
     const second = try support.join(host, .none);
     defer second.client.destroy();
@@ -389,6 +393,8 @@ test "sessions are served on arrival without the periodic sweep" {
     const first = try support.join(host, .none);
     defer first.client.destroy();
     const second = try support.join(host, .zlib);
+    var second_live = true;
+    defer if (second_live) second.client.destroy();
 
     var storage: [64]u8 = undefined;
     for ([_]@TypeOf(first){ first, second, first }) |joined| {
@@ -425,6 +431,7 @@ test "sessions are served on arrival without the periodic sweep" {
     }
 
     second.client.destroy();
+    second_live = false;
     try support.expectDisconnect(host, second.session, .remote);
 }
 
