@@ -26,8 +26,7 @@ pub fn build(b: *std.Build) void {
 
     const libdeflate = b.option(bool, "libdeflate", "Compress session batches with libdeflate rather than std's deflate") orelse true;
     const local = b.option(bool, "local-nethernet", "Use the sibling nethernet-zig checkout") orelse false;
-    const dep = if (local) "nethernet_local" else "nethernet";
-    const imports = nativeImports(b, target, optimize, dep, native_prefix, libdeflate, libc_file) orelse return;
+    const imports = nativeImports(b, target, optimize, local, native_prefix, libdeflate, libc_file) orelse return;
     const native = b.createModule(.{
         .root_source_file = b.path("src/native.zig"),
         .target = target,
@@ -107,7 +106,7 @@ pub fn build(b: *std.Build) void {
     addLibraryPath(b, phpt, target, library_path);
     b.step("phpt", "Run PHPT tests against the built extension").dependOn(&phpt.step);
 
-    const bench_imports = nativeImports(b, target, .ReleaseFast, dep, native_prefix, libdeflate, libc_file) orelse return;
+    const bench_imports = nativeImports(b, target, .ReleaseFast, local, native_prefix, libdeflate, libc_file) orelse return;
     const bench_native = b.createModule(.{
         .root_source_file = b.path("src/native.zig"),
         .target = target,
@@ -155,9 +154,12 @@ pub fn build(b: *std.Build) void {
     b.step("bench-php", "Run PHP boundary and end-to-end benchmarks").dependOn(&php_bench.step);
 }
 
-fn nativeImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, dep: []const u8, native_prefix: []const u8, libdeflate: bool, libc_file: ?[]const u8) ?[3]std.Build.Module.Import {
+fn nativeImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, local: bool, native_prefix: []const u8, libdeflate: bool, libc_file: ?[]const u8) ?[3]std.Build.Module.Import {
     const args = .{ .target = target, .optimize = optimize };
-    const nethernet = b.lazyDependency(dep, .{ .target = target, .optimize = optimize, .@"native-prefix" = native_prefix }) orelse return null;
+    const nethernet = (if (local)
+        b.lazyDependency("nethernet_local", .{ .target = target, .optimize = optimize, .@"local-rtc" = true })
+    else
+        b.lazyDependency("nethernet", .{ .target = target, .optimize = optimize, .@"native-prefix" = native_prefix })) orelse return null;
     return .{
         .{ .name = "bedwire", .module = b.dependency("bedwire", .{ .target = target, .optimize = optimize, .libdeflate = libdeflate, .@"libc-file" = libc_file }).module("bedwire") },
         .{ .name = "nethernet", .module = nethernet.module("nethernet") },
