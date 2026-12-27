@@ -193,6 +193,14 @@ test "per-session byte rate limit disconnects floods past one burst" {
     try support.expectDisconnect(host, joined.session, .overload);
 }
 
+fn expectEventStall(host: *native.Host) !void {
+    const deadline = support.Deadline.in(host.io(), 2000);
+    while (host.statistics().event_stalls == 0) {
+        if (deadline.expired()) return error.Timeout;
+        try host.io().sleep(.fromMilliseconds(5), .awake);
+    }
+}
+
 test "a stalled event consumer throttles peers instead of dropping packets" {
     const host = try start(.{ .event_queue_bytes = 512 * 1024, .max_batch_bytes = 64 * 1024 });
     defer host.destroy();
@@ -206,9 +214,7 @@ test "a stalled event consumer throttles peers instead of dropping packets" {
         var storage: [1100]u8 = undefined;
         try joined.client.send(&.{packets.raw(&storage, packets.text, &body)});
     }
-    // Give the worker time to fill the queue while nothing drains it.
-    try host.io().sleep(.fromMilliseconds(300), .awake);
-    try testing.expect(host.statistics().event_stalls > 0);
+    try expectEventStall(host);
 
     var seen: usize = 0;
     while (seen < sent) {
@@ -421,8 +427,7 @@ test "sessions are served on arrival without the periodic sweep" {
         var frame: [1100]u8 = undefined;
         try first.client.send(&.{packets.raw(&frame, packets.text, &block)});
     }
-    try host.io().sleep(.fromMilliseconds(300), .awake);
-    try testing.expect(host.statistics().event_stalls > 0);
+    try expectEventStall(host);
     for (0..sent) |i| {
         const event = try support.nextEvent(host, 10_000);
         defer event.deinit();
