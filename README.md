@@ -41,7 +41,7 @@ Other build options:
 
 - `-Dlibdeflate=false` swaps libdeflate (the default) for std's deflate.
 - `-Dlibc-file=...` is for cross builds.
-- For Windows: `sh ../phpz/scripts/build-windows.sh --php-version 8.4.14 --zts -- -Dnative-prefix=...` produces `php_bedwire.dll`.
+- For Windows: `bash ../phpz/scripts/build.sh --target x86_64-windows-msvc --php-version 8.4.14 --zts -- -Dnative-prefix=...` produces `php_bedwire.dll`.
 
 Regenerate `bedwire_arginfo.h` with `php gen_stub.php bedwire.stub.php` after editing the stub.
 

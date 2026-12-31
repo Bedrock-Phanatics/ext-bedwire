@@ -227,7 +227,7 @@ fn parseOptions(table: *Array, config: *native.Config, path: *[4096:0]u8, lists:
     var entries = table.iterator();
     while (entries.next()) |entry| {
         const key = switch (entry.key) {
-            .string => |name| name,
+            .str => |name| name.slice(),
             .int => return exception.argumentValueError(3, "must use string keys", .{}),
         };
         const value = deref(entry.value);

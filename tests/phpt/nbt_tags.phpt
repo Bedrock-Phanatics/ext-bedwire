@@ -39,7 +39,9 @@ foreach ([Nbt::JAVA, Nbt::BEDROCK, Nbt::NETWORK] as $format) {
 $network = Nbt::write(new TreeRoot($root), Nbt::NETWORK);
 [$first, $end] = Nbt::readAt($network . $network, Nbt::NETWORK, strlen($network));
 var_dump($end === 2 * strlen($network), $first instanceof TreeRoot);
-var_dump(count(Nbt::readMultiple($network . $network . $network, Nbt::NETWORK)));
+$batch = $network . Nbt::write(new TreeRoot(new StringTag("other"), "second"), Nbt::NETWORK) . $network;
+$decoded = Nbt::readMultiple($batch, Nbt::NETWORK);
+var_dump(count($decoded), Nbt::writeMultiple($decoded, Nbt::NETWORK) === $batch);
 var_dump(Nbt::writeMultiple([new TreeRoot($root), new TreeRoot($root)], Nbt::NETWORK) === $network . $network);
 
 $headless = Nbt::writeHeadless($items, Nbt::BEDROCK);
@@ -75,6 +77,8 @@ try {
 } catch (Bedwire\NbtException $e) {
     echo $e->getMessage(), "\n";
 }
+unset($cycle, $e);
+gc_collect_cycles();
 ?>
 --EXPECT--
 string(5) "level"
@@ -125,6 +129,7 @@ int(7)
 bool(true)
 bool(true)
 int(3)
+bool(true)
 bool(true)
 030200000001000000feffffff
 int(-2)

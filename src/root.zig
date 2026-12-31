@@ -30,7 +30,7 @@ fn finishRequest() !void {
 
 pub const ExceptionClass = phpz.Class("Bedwire\\Exception", struct {}, .{ .register = struct {
     fn register(register_fn: anytype) *phpz.ClassEntry {
-        return register_fn(.{phpz.ClassEntry.builtin("RuntimeException")});
+        return register_fn(.{phpz.ClassEntry.internal("RuntimeException")});
     }
 }.register });
 

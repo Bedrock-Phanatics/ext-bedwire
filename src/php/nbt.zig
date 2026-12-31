@@ -243,7 +243,7 @@ const Writer = struct {
                     const item = iterator.next().?;
                     entry.* = .{
                         .name = switch (item.key) {
-                            .string => |name| @constCast(name),
+                            .str => |name| @constCast(name.slice()),
                             .int => |index| try std.fmt.allocPrint(self.arena, "{d}", .{index}),
                         },
                         .value = try self.tagOf(item.value, depth + 1),
@@ -379,6 +379,8 @@ pub const Nbt = struct {
             try reader.treeRoot(&parsed.document, &root);
             list.appendValue(&root);
             from += parsed.len;
+            // The PHP tree now owns its strings and arrays. Reuse scratch space for the next document.
+            if (from < data.len) _ = arena.reset(.retain_capacity);
         }
         return list.finish();
     }

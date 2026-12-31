@@ -1,12 +1,12 @@
 .{
     .name = .ext_bedwire,
-    .version = "0.5.11",
+    .version = "0.5.12",
     .fingerprint = 0x374ec9c8fdc6c9c6,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .phpz = .{
-            .url = "git+https://github.com/happystraw/phpz#00d4eb9fcfd42382aae489444727926b8bf16f1d",
-            .hash = "phpz-0.0.0-D3BhOA2wFQDjzXMVqZDonjuSSt89tqNJiLJKz2UIugAr",
+            .url = "git+https://github.com/happystraw/phpz#479a0ea8199fa65c1672b2bb001266cdb5919792",
+            .hash = "phpz-0.2.0-D3BhOCInJQAQlKyQWV-IDIGNVwTbIFxxc1CT5a3piyL4",
         },
         .bedwire = .{
             .url = "https://codeload.github.com/Bedrock-Phanatics/bedwire/tar.gz/1348ecf57c5503aaab43a8f1975d40bae6cb8240",
