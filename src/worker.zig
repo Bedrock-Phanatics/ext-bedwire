@@ -1,9 +1,11 @@
-//! The network thread. It owns every NetherNet connection and Bedwire session and never touches Zend.
+//! The network thread. It owns every connection and Bedwire session and never touches Zend.
 const std = @import("std");
 const bedwire = @import("bedwire");
 const nethernet = @import("nethernet");
 
 const host_mod = @import("host.zig");
+const raknet = @import("raknet.zig");
+const Connection = @import("connection.zig").Connection;
 
 const Config = host_mod.Config;
 const Shared = host_mod.Shared;
@@ -20,6 +22,16 @@ const Receipt = struct { id: u64, sent_at: u64 };
 /// Receipts a session can have waiting. Past this the newest one absorbs the next, which only delays its event.
 const max_receipts = 16;
 
+/// The encryption handshake RakNet needs after the login, which PHP never sees.
+const Securing = enum {
+    /// Not started, or none is needed.
+    none,
+    /// The player's key is known, so the handshake can go out.
+    due,
+    /// Waiting for the player's answer, with PHP's commands held back in `Slot.held`.
+    waiting,
+};
+
 const Slot = struct {
     owner: *Worker = undefined,
     generation: u32 = 0,
@@ -28,7 +40,7 @@ const Slot = struct {
     timed: bool = false,
     /// Position in `Worker.active`.
     position: u32 = 0,
-    connection: *nethernet.Connection = undefined,
+    connection: Connection = undefined,
     session: bedwire.Session = undefined,
     reason: Reason = .remote,
     logged_in: bool = false,
@@ -43,6 +55,25 @@ const Slot = struct {
     /// Oldest first, so `sent_at` only grows along the list.
     receipts: [max_receipts]Receipt = undefined,
     receipts_len: u8 = 0,
+    /// Whether Bedrock's own encryption runs on top of the transport.
+    encrypted: bool = false,
+    securing: Securing = .none,
+    /// Commands for after the handshake, each behind its tag and length.
+    held: std.ArrayList(u8) = .empty,
+    /// When a disconnect held back in there stops waiting for the player's answer.
+    held_disconnect_ms: ?u64 = null,
+    /// A login verified here but not yet proven to be the sender's, as the events PHP gets once it is.
+    unproven: ?Unproven = null,
+};
+
+const Unproven = struct {
+    login: []u8,
+    packet: []u8,
+
+    fn deinit(self: Unproven, allocator: std.mem.Allocator) void {
+        allocator.free(self.login);
+        allocator.free(self.packet);
+    }
 };
 
 /// Bedwire's view of the JWKS that nethernet's authority last fetched.
@@ -139,6 +170,8 @@ pub const Worker = struct {
     const command_bytes_per_turn = 1024 * 1024;
     const messages_per_turn = 64;
     const drain_poll_ms = 10;
+    /// What a closing session gets to receive what was already sent.
+    const drain_timeout_ms = 2000;
     /// Nothing signals when SCTP takes data out of the send buffer, so waiting receipts are checked on a timer.
     const receipt_poll_ms = 2;
 
@@ -148,6 +181,9 @@ pub const Worker = struct {
     config: *const Config,
     listener: *nethernet.EndpointListener,
     lan: ?Lan,
+    raknet_listener: ?*raknet.Listener,
+    /// Proves the server's side of a session's encryption.
+    identity_key: nethernet.IdentityKeyPair,
     trust: *Trust,
     authority: ?*Authority,
     keys: Keys = .{},
@@ -261,6 +297,15 @@ pub const Worker = struct {
         lan_connection.verify_client = trust.verifier(true);
         var lan: ?Lan = if (config.lan_port != 0) try Lan.open(allocator, io, config, lan_connection, &shared.wakeup) else null;
         errdefer if (lan) |*value| value.close();
+        const raknet_listener: ?*raknet.Listener = if (config.raknet_address) |address| try .listen(allocator, io, address, .{
+            .max_sessions = config.max_sessions,
+            .receive_queue_bytes = config.receive_queue_bytes,
+            .send_buffer_bytes = config.send_buffer_bytes,
+            .handshakes_per_second_per_address = config.raknet_handshake_rate,
+            .status = .{ .context = shared, .get = status },
+            .wakeup = &shared.wakeup,
+        }) else null;
+        errdefer comptime unreachable;
 
         self.* = .{
             .allocator = allocator,
@@ -269,6 +314,8 @@ pub const Worker = struct {
             .config = config,
             .listener = listener,
             .lan = lan,
+            .raknet_listener = raknet_listener,
+            .identity_key = identity_key,
             .trust = trust,
             .ice_servers = ice_servers,
             .authority = authority,
@@ -289,6 +336,7 @@ pub const Worker = struct {
     pub fn destroy(self: *Worker) void {
         self.listener.destroy();
         if (self.lan) |*lan| lan.close();
+        if (self.raknet_listener) |listener| listener.destroy();
         self.allocator.destroy(self.trust);
         self.allocator.free(self.ice_servers);
         self.keys.deinit(self.allocator);
@@ -452,8 +500,8 @@ pub const Worker = struct {
         var sent = self.closed_bytes_sent;
         for (self.active[0..self.active_len]) |index| {
             const connection = self.slots[index].connection;
-            received += connection.received_bytes;
-            sent += connection.sent_bytes;
+            received += connection.receivedBytes();
+            sent += connection.sentBytes();
         }
         self.stats.bytes_received = received;
         self.stats.bytes_sent = sent;
@@ -476,8 +524,9 @@ pub const Worker = struct {
     }
 
     fn acceptConnections(self: *Worker) void {
-        while (self.listener.pollAccept() catch null) |connection| self.open(connection);
-        if (self.lan) |lan| while (lan.listener.pollAccept() catch null) |connection| self.open(connection);
+        while (self.listener.pollAccept() catch null) |connection| self.open(.{ .nethernet = connection });
+        if (self.lan) |lan| while (lan.listener.pollAccept() catch null) |connection| self.open(.{ .nethernet = connection });
+        if (self.raknet_listener) |listener| while (listener.pollAccept()) |connection| self.open(.{ .raknet = connection });
     }
 
     /// Keeps the LAN advertisement in step with the status PHP sets and the live player count.
@@ -503,16 +552,29 @@ pub const Worker = struct {
         lan.players = players;
     }
 
-    fn open(self: *Worker, connection: *nethernet.Connection) void {
+    fn open(self: *Worker, connection: Connection) void {
         var address_buffer: [256]u8 = undefined;
         var unused: [256]u8 = undefined;
-        const address = if (connection.selectedIceAddresses(&unused, &address_buffer) catch null) |pair| pair.remote else "";
+        var id_buffer: [20]u8 = undefined;
+        const address: []const u8, const network_id: []const u8, const public_key, const issuer_verified = switch (connection) {
+            .nethernet => |value| .{
+                if (value.selectedIceAddresses(&unused, &address_buffer) catch null) |pair| pair.remote else "",
+                value.remote_id[0..@min(value.remote_id.len, 256)],
+                value.public_key,
+                value.identity_issuer_verified,
+            },
+            .raknet => |value| .{
+                std.fmt.bufPrint(&address_buffer, "{f}", .{value.address}) catch unreachable,
+                std.fmt.bufPrint(&id_buffer, "{d}", .{value.guid}) catch unreachable,
+                null,
+                false,
+            },
+        };
         var digest: [32]u8 = undefined;
-        const identity: []const u8 = if (connection.public_key) |key| blk: {
+        const identity: []const u8 = if (public_key) |key| blk: {
             std.crypto.hash.sha2.Sha256.hash(&bedwire.crypto.spki.encode(key), &digest, .{});
             break :blk &digest;
         } else &.{};
-        const network_id = connection.remote_id[0..@min(connection.remote_id.len, 256)];
 
         const len = 12 + address.len + identity.len + network_id.len;
         const refused = self.shutdown_deadline != null or self.free_len == 0;
@@ -522,12 +584,14 @@ pub const Worker = struct {
             connection.destroy();
             return;
         };
+        const encrypted = connection == .raknet and self.config.raknet_encryption;
         const session = bedwire.Session.init(.server, .{
             .pool = &self.pool,
             .protocol_version = self.config.protocol_version,
             .policy = .{
-                .encryption = .disabled,
-                .batch_header = false,
+                // NetherNet frames have no 0xfe header, and DTLS stands in for Bedrock's own encryption
+                .encryption = if (encrypted) .required else .disabled,
+                .batch_header = connection == .raknet,
                 .directions = if (self.directions) |*directions| directions else null,
             },
         }) catch {
@@ -552,6 +616,7 @@ pub const Worker = struct {
             .refilled_ms = now,
             .byte_tokens = host_mod.max_frame_bytes,
             .bytes_refilled_ms = now,
+            .encrypted = encrypted,
         };
         self.active[self.active_len] = index;
         self.active_len += 1;
@@ -560,7 +625,7 @@ pub const Worker = struct {
         std.mem.writeInt(u64, record[0..8], self.sessionId(slot), .little);
         std.mem.writeInt(u16, record[8..10], @intCast(address.len), .little);
         record[10] = @intCast(identity.len);
-        record[11] = @intFromBool(connection.identity_issuer_verified);
+        record[11] = @intFromBool(issuer_verified) | @as(u8, @backingInt(host_mod.Transport.of(connection))) << 1;
         @memcpy(record[12..][0..address.len], address);
         @memcpy(record[12 + address.len ..][0..identity.len], identity);
         @memcpy(record[12 + address.len + identity.len ..], network_id);
@@ -581,10 +646,11 @@ pub const Worker = struct {
         if (slot.phase == .draining) self.draining -= 1;
         if (slot.timed) self.timed -= 1;
 
-        const callback = slot.connection.callbackStats();
-        self.stats.receive_pauses += callback.receive_pauses;
-        self.closed_bytes_received += slot.connection.received_bytes;
-        self.closed_bytes_sent += slot.connection.sent_bytes;
+        self.stats.receive_pauses += slot.connection.receivePauses();
+        self.closed_bytes_received += slot.connection.receivedBytes();
+        self.closed_bytes_sent += slot.connection.sentBytes();
+        slot.held.deinit(self.allocator);
+        if (slot.unproven) |unproven| unproven.deinit(self.allocator);
         slot.session.deinit();
         slot.connection.destroy();
 
@@ -612,7 +678,7 @@ pub const Worker = struct {
         self.dropReceipts(slot);
         slot.session.beginClose();
         slot.phase = .draining;
-        slot.drain_deadline_ms = now + slot.connection.options.graceful_shutdown_timeout_ms;
+        slot.drain_deadline_ms = now + drain_timeout_ms;
         self.draining += 1;
         self.shared.live[self.indexOf(slot)].store(0, .release);
     }
@@ -649,7 +715,7 @@ pub const Worker = struct {
     fn settleReceipts(self: *Worker, slot: *Slot) void {
         const len = slot.receipts_len;
         if (len == 0) return;
-        const buffered = slot.connection.diagnostics().reliable.buffered_outgoing_bytes orelse 0;
+        const buffered = slot.connection.queuedBytes();
         var done: usize = 0;
         while (done < len and buffered <= slot.reliable_sent - slot.receipts[done].sent_at) done += 1;
         if (done == 0) return;
@@ -750,29 +816,29 @@ pub const Worker = struct {
                     return .idle;
                 }
             }
-            const event = slot.connection.poll() catch {
+            const message = slot.connection.next() catch {
                 self.release(slot);
                 return .released;
             } orelse return .idle;
-            const message = switch (event) {
-                .signal => continue,
-                .message => |message| message,
-            };
             if (slot.phase != .open) continue;
-            if (message.reliability != .reliable) {
-                self.deliverUnreliable(slot, message.data);
+            if (!message.reliable) {
+                self.deliverUnreliable(slot, message.bytes);
                 continue;
             }
-            if (!self.takeBytes(slot, message.data.len)) {
+            if (!self.takeBytes(slot, message.bytes.len)) {
                 self.overload(slot, .byte_rate);
                 continue;
             }
-            self.ingest(slot, message.data) catch |err| switch (err) {
-                error.EventQueueFull => self.overload(slot, .event_queue),
-                error.PacketRate => self.overload(slot, .packet_rate),
-                error.Unauthenticated => self.fail(slot, .authentication),
-                else => self.fail(slot, .protocol),
+            self.ingest(slot, message.bytes) catch |err| {
+                switch (err) {
+                    error.EventQueueFull => self.overload(slot, .event_queue),
+                    error.PacketRate => self.overload(slot, .packet_rate),
+                    error.Unauthenticated => self.fail(slot, .authentication),
+                    else => self.fail(slot, .protocol),
+                }
+                continue;
             };
+            if (slot.securing == .due) self.startEncryption(slot);
         }
         return .busy;
     }
@@ -797,28 +863,147 @@ pub const Worker = struct {
         var packets = try slot.session.ingestBorrowed(payload);
         defer packets.deinit();
         const id = self.sessionId(slot);
+        var secured = false;
 
         while (packets.next()) |packet| {
             if (!self.takeToken(slot)) return error.PacketRate;
-            if (packet.kind == .login and self.authority != null) try self.authenticate(slot, packet);
-            const bytes = self.emit(.packet, 8 + packet.bytes.len) orelse return error.EventQueueFull;
-            std.mem.writeInt(u64, bytes[0..8], id, .little);
-            @memcpy(bytes[8..], packet.bytes);
-            self.commitEvent();
+            if (slot.securing == .waiting) {
+                // Only the holder of the login's key could have encrypted this, so the player is who the login says
+                if (packet.kind != .client_to_server_handshake) return error.UnexpectedPacket;
+                secured = true;
+                continue;
+            }
             self.stats.packets_received += 1;
+            if (packet.kind == .login and self.authority != null) {
+                const login = try self.authenticate(slot, packet);
+                if (slot.encrypted) if (login) |event| {
+                    // Signed for the player, but anyone who has seen it could have sent it
+                    errdefer self.allocator.free(event);
+                    slot.unproven = .{ .login = event, .packet = try self.allocator.dupe(u8, packet.bytes) };
+                    continue;
+                };
+                if (login) |event| {
+                    defer self.allocator.free(event);
+                    try self.emitSession(.login, id, event);
+                }
+            }
+            try self.emitSession(.packet, id, packet.bytes);
         }
+        if (secured) return self.finishEncryption(slot);
         _ = slot.session.settle();
+    }
+
+    fn emitSession(self: *Worker, event: Event, id: u64, bytes: []const u8) !void {
+        const out = self.emit(event, 8 + bytes.len) orelse return error.EventQueueFull;
+        std.mem.writeInt(u64, out[0..8], id, .little);
+        @memcpy(out[8..], bytes);
+        self.commitEvent();
+    }
+
+    /// Once a login's key is known, the player has to prove it holds it before anything else is sent.
+    fn keyVerified(slot: *Slot) void {
+        if (slot.encrypted) {
+            if (slot.securing == .none and !slot.session.encrypted()) slot.securing = .due;
+        } else slot.logged_in = true;
+    }
+
+    fn startEncryption(self: *Worker, slot: *Slot) void {
+        self.sendHandshake(slot) catch return self.fail(slot, .remote);
+        slot.securing = .waiting;
+    }
+
+    fn sendHandshake(self: *Worker, slot: *Slot) !void {
+        var salt: [16]u8 = undefined;
+        self.io.random(&salt);
+        const token = try bedwire.auth.login.serverHandshake(self.allocator, self.identity_key, salt, self.limits);
+        defer self.allocator.free(token);
+        const buffer = try self.allocator.alloc(u8, token.len + 16);
+        defer self.allocator.free(buffer);
+        {
+            const frame = try slot.session.encode(&.{try bedwire.control.encode(buffer, bedwire.control.ServerToClientHandshake{ .token = token })});
+            defer frame.release();
+            try slot.connection.send(frame.bytes);
+            slot.reliable_sent += frame.bytes.len;
+            self.stats.batches_sent += 1;
+        }
+        try slot.session.installServerCrypto(self.identity_key.secret_key, salt);
+    }
+
+    /// Sends what PHP queued while the handshake was under way.
+    fn finishEncryption(self: *Worker, slot: *Slot) !void {
+        try slot.session.advance(.resource_packs);
+        slot.securing = .none;
+        slot.logged_in = true;
+        if (slot.unproven) |login| {
+            slot.unproven = null;
+            defer login.deinit(self.allocator);
+            const id = self.sessionId(slot);
+            try self.emitSession(.login, id, login.login);
+            try self.emitSession(.packet, id, login.packet);
+        }
+        slot.held_disconnect_ms = null;
+        var held = slot.held;
+        slot.held = .empty;
+        defer held.deinit(self.allocator);
+        var records: Held = .{ .bytes = held.items };
+        while (slot.phase == .open) {
+            const record = records.next() orelse return;
+            self.apply(slot, record.tag, record.bytes, &records);
+        }
+    }
+
+    /// Reads `Slot.held` the way the command ring is read.
+    const Held = struct {
+        bytes: []u8,
+        offset: usize = 0,
+
+        fn next(self: *Held) ?struct { tag: u32, bytes: []u8 } {
+            if (self.offset == self.bytes.len) return null;
+            const header = self.bytes[self.offset..][0..8];
+            const bytes = self.bytes[self.offset + 8 ..][0..std.mem.readInt(u32, header[4..8], .little)];
+            self.offset += 8 + bytes.len;
+            return .{ .tag = std.mem.readInt(u32, header[0..4], .little), .bytes = bytes };
+        }
+
+        fn position(self: *const Held) usize {
+            return self.offset;
+        }
+
+        fn rewind(self: *Held, mark: usize) void {
+            self.offset = mark;
+        }
+    };
+
+    fn hold(self: *Worker, slot: *Slot, tag: u32, bytes: []const u8) void {
+        if (tag == @backingInt(Command.accept_login)) {
+            // Accepting a login that was already verified here changes nothing
+            const accepted = bedwire.crypto.spki.decode(bytes[8..]) catch return self.fail(slot, .authentication);
+            const verified = slot.session.peer_key.?;
+            if (!std.mem.eql(u8, &accepted.toUncompressedSec1(), &verified.toUncompressedSec1())) self.fail(slot, .protocol);
+            return;
+        }
+        // The player gets what was sent before, but one that never answers doesn't keep its session for longer
+        if (tag == @backingInt(Command.disconnect) and slot.held_disconnect_ms == null) slot.held_disconnect_ms = self.clock() + drain_timeout_ms;
+        const held = &slot.held;
+        if (held.items.len + 8 + bytes.len > self.config.send_buffer_bytes) return self.overload(slot, .send_buffer);
+        held.ensureUnusedCapacity(self.allocator, 8 + bytes.len) catch return self.fail(slot, .remote);
+        var header: [8]u8 = undefined;
+        std.mem.writeInt(u32, header[0..4], tag, .little);
+        std.mem.writeInt(u32, header[4..8], @intCast(bytes.len), .little);
+        held.appendSliceAssumeCapacity(&header);
+        held.appendSliceAssumeCapacity(bytes);
     }
 
     /// Session ID, name length, UUID and the client key's DER, ahead of the name and XUID.
     pub const login_header = 46 + @sizeOf(@TypeOf(bedwire.crypto.spki.encode(undefined)));
 
-    /// Verifies Microsoft-signed logins here and reports them before the Login packet. Others, such as offline
-    /// or proxy logins, are left to PHP, and the session cannot pass the login stage until it calls acceptLogin.
-    fn authenticate(self: *Worker, slot: *Slot, packet: bedwire.Packet) !void {
+    /// Verifies Microsoft-signed logins here and returns the event PHP gets before the Login packet, without its
+    /// session ID. Others, such as offline or proxy logins, are left to PHP, and the session cannot pass the login
+    /// stage until it calls acceptLogin.
+    fn authenticate(self: *Worker, slot: *Slot, packet: bedwire.Packet) !?[]u8 {
         var identity = self.verifyLogin(slot, packet) catch {
             self.stats.login_fallbacks += 1;
-            return;
+            return null;
         };
         defer identity.deinit();
         try slot.session.installVerifiedClientKey(identity.public_key);
@@ -826,19 +1011,20 @@ pub const Worker = struct {
 
         const name = identity.display_name[0..@min(identity.display_name.len, std.math.maxInt(u16))];
         const key = bedwire.crypto.spki.encode(identity.public_key);
-        const bytes = self.emit(.login, login_header + name.len + identity.xuid.len) orelse return error.EventQueueFull;
-        std.mem.writeInt(u64, bytes[0..8], self.sessionId(slot), .little);
-        std.mem.writeInt(u16, bytes[8..10], @intCast(name.len), .little);
-        @memcpy(bytes[10..46], identity.uuid);
-        @memcpy(bytes[46..login_header], &key);
-        @memcpy(bytes[login_header..][0..name.len], name);
-        @memcpy(bytes[login_header + name.len ..], identity.xuid);
-        self.commitEvent();
-        slot.logged_in = true;
+        var length: [2]u8 = undefined;
+        std.mem.writeInt(u16, &length, @intCast(name.len), .little);
+        const event = try std.mem.concat(self.allocator, u8, &.{ &length, identity.uuid, &key, name, identity.xuid });
+        std.debug.assert(8 + event.len == login_header + name.len + identity.xuid.len);
+        keyVerified(slot);
+        return event;
     }
 
     fn verifyLogin(self: *Worker, slot: *Slot, packet: bedwire.Packet) !bedwire.Identity {
-        const keys = try self.currentKeys();
+        // Players over RakNet never pass signaling, where the keys are refreshed otherwise. Rate limited there.
+        const keys = self.currentKeys() catch |err| {
+            self.authority.?.refreshInBackground();
+            return err;
+        };
         const login = try slot.session.decodeControl(bedwire.control.Login, packet);
         const request = try bedwire.auth.decodeConnectionRequest(login.connection_request, self.limits);
         var envelope = try bedwire.auth.parseChainEnvelope(self.allocator, request.chain_data, self.limits);
@@ -846,7 +1032,10 @@ pub const Worker = struct {
         if (envelope.authentication_type != 0) return error.Unauthenticated;
         const token = envelope.token orelse return error.Unauthenticated;
         const now = std.Io.Clock.real.now(self.io).toSeconds();
-        var identity = try bedwire.auth.verifyOidc(self.allocator, token, request.client_data, .{ .now = now, .keys = keys }, self.limits);
+        var identity = bedwire.auth.verifyOidc(self.allocator, token, request.client_data, .{ .now = now, .keys = keys }, self.limits) catch |err| {
+            if (err == error.UnknownKey) self.authority.?.refreshInBackground();
+            return err;
+        };
         errdefer identity.deinit();
         if (identity.uuid.len != 36) return error.Unauthenticated;
         return identity;
@@ -909,6 +1098,7 @@ pub const Worker = struct {
             if (slot.phase == .open and !slot.logged_in and now -| slot.opened_ms >= self.config.login_timeout_ms) {
                 self.fail(slot, .timeout);
             }
+            if (slot.phase == .open) if (slot.held_disconnect_ms) |due| if (now >= due) self.close(slot, .server, now);
         }
         self.sumTraffic();
         self.advertise();
@@ -922,8 +1112,7 @@ pub const Worker = struct {
         while (i < self.active_len) {
             const slot = &self.slots[self.active[i]];
             const done = slot.phase == .draining and
-                (now >= slot.drain_deadline_ms or (slot.connection.diagnostics().bufferedOutgoingBytes() == 0 and
-                    slot.connection.unackedAmount() == 0));
+                (now >= slot.drain_deadline_ms or slot.connection.drained());
             if (done) self.release(slot) else i += 1;
         }
     }
@@ -935,7 +1124,7 @@ pub const Worker = struct {
         for (0..commands_per_turn) |done| {
             const record = ring.next() orelse return false;
             bytes += record.bytes.len;
-            self.dispatch(@fromBackingInt(@intCast(record.tag)), record.bytes);
+            self.dispatch(record.tag, record.bytes);
             if (bytes >= command_bytes_per_turn) break;
             // PHP gets the space back while the rest is still being sent
             if (done % 64 == 63) ring.release();
@@ -943,40 +1132,46 @@ pub const Worker = struct {
         return !ring.isEmpty();
     }
 
-    fn dispatch(self: *Worker, command: Command, bytes: []u8) void {
+    fn dispatch(self: *Worker, tag: u32, bytes: []u8) void {
         const slot = self.resolve(std.mem.readInt(u64, bytes[0..8], .little)) orelse return;
-        switch (command) {
-            .send => self.handleSend(slot, bytes),
+        if (slot.securing == .waiting) return self.hold(slot, tag, bytes);
+        self.apply(slot, tag, bytes, &self.shared.commands);
+    }
+
+    /// `source` is where the command came from, with the ones after it still to be read.
+    fn apply(self: *Worker, slot: *Slot, tag: u32, bytes: []const u8, source: anytype) void {
+        switch (@as(Command, @fromBackingInt(@intCast(tag)))) {
+            .send => self.handleSend(slot, bytes, source),
             .disconnect => self.close(slot, .server, self.clock()),
             .accept_login => {
                 const key = bedwire.crypto.spki.decode(bytes[8..]) catch return self.fail(slot, .authentication);
                 slot.session.installVerifiedClientKey(key) catch return self.fail(slot, .protocol);
-                slot.logged_in = true;
+                keyVerified(slot);
+                if (slot.securing == .due) self.startEncryption(slot);
             },
-            .send_unreliable => slot.connection.send(bytes[8..], .unreliable) catch {
+            .send_unreliable => slot.connection.sendUnreliable(bytes[8..]) catch {
                 self.stats.unreliable_dropped += 1;
             },
             .receipt => self.queueReceipt(slot, std.mem.readInt(u64, bytes[8..16], .little)),
         }
     }
 
-    fn handleSend(self: *Worker, slot: *Slot, bytes: []u8) void {
+    fn handleSend(self: *Worker, slot: *Slot, bytes: []const u8, source: anytype) void {
         var packets: [host_mod.max_packets_per_batch][]const u8 = undefined;
         var count: usize = 0;
         var total: usize = 0;
         _ = self.gather(bytes, &packets, &count, &total);
 
         // Merge sends already queued for this session into one frame.
-        const ring = &self.shared.commands;
         const id = self.sessionId(slot);
         while (true) {
-            const mark = ring.position();
-            const next = ring.next() orelse break;
+            const mark = source.position();
+            const next = source.next() orelse break;
             const merged = next.tag == @backingInt(Command.send) and
                 std.mem.readInt(u64, next.bytes[0..8], .little) == id and
                 self.gather(next.bytes, &packets, &count, &total);
             if (!merged) {
-                ring.rewind(mark);
+                source.rewind(mark);
                 break;
             }
         }
@@ -1043,7 +1238,7 @@ pub const Worker = struct {
         };
         defer frame.release();
         self.stats.batches_sent += 1;
-        slot.connection.send(frame.bytes, .reliable) catch |err| {
+        slot.connection.send(frame.bytes) catch |err| {
             // A peer that stops reading until its send buffer fills is disconnected rather than buffered without bound.
             if (err == error.Backpressure) self.overload(slot, .send_buffer) else self.fail(slot, .remote);
             return err;

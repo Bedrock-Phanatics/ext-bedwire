@@ -12,6 +12,10 @@
             .url = "https://codeload.github.com/Bedrock-Phanatics/bedwire/tar.gz/1348ecf57c5503aaab43a8f1975d40bae6cb8240",
             .hash = "bedwire-0.10.0-6vrYrbKyIQAiWOwbTRQ0ELxl7zQl6of8EwWQOzsqZ7z9",
         },
+        .raknet = .{
+            .url = "git+https://github.com/kittenlord137/raknet-zig#6ade4b959aa3b28b0a1f899e10ca8762ed0699e4",
+            .hash = "zig_raknet-0.4.0-1HPoU9YBEAD5cJVh3XbZo7gNHyTEPbVEV0srZ766ViNx",
+        },
         .nethernet_local = .{ .path = "../nethernet-zig", .lazy = true },
         .nethernet = .{
             .lazy = true,

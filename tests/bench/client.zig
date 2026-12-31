@@ -1,4 +1,4 @@
-//! Load client for the PHP benchmark: `client <port> <sessions> <rate_hz> <seconds> <size>`.
+//! Load client for the PHP benchmark: `client <port|raknet:port> <sessions> <rate_hz> <seconds> <size>`.
 //! It logs every session in, sends stamped packets for the duration and prints one JSON summary line.
 const std = @import("std");
 const bedwire = @import("bedwire");
@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 6) return error.Usage;
-    const port = try std.fmt.parseInt(u16, args[1], 10);
+    const target = try peer_mod.Target.parse(args[1]);
     const sessions = try std.fmt.parseInt(usize, args[2], 10);
     const rate = try std.fmt.parseInt(u32, args[3], 10);
     const seconds = try std.fmt.parseInt(u32, args[4], 10);
@@ -30,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
 
     const join_start = peer_mod.nowNs(io);
     for (0..sessions) |_| {
-        const peer = try peer_mod.Peer.connect(allocator, io, port, &pool, &wakeup);
+        const peer = try peer_mod.Peer.connect(allocator, io, target, &pool, &wakeup);
         try peers.append(allocator, peer);
         try peer.login();
         peer.latencies = &latencies;
@@ -53,7 +53,9 @@ pub fn main(init: std.process.Init) !void {
             next += interval;
         }
         for (peers.items) |peer| peer.pump();
-        const wait = (next -| peer_mod.nowNs(io)) / std.time.ns_per_us;
+        var wait = (next -| peer_mod.nowNs(io)) / std.time.ns_per_us;
+        // Nothing signals the wakeup for RakNet
+        if (target == .raknet) wait = @min(wait, 1000);
         wakeup.wait(io, token, .{ .duration = .{ .raw = .fromMicroseconds(@intCast(@max(wait, 50))), .clock = .awake } }) catch {};
     }
     // Let the last echoes arrive.
@@ -61,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
     while (latencies.items.len < sent and peer_mod.nowNs(io) < drain_end) {
         const token = wakeup.prepare();
         for (peers.items) |peer| peer.pump();
-        wakeup.wait(io, token, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }) catch {};
+        wakeup.wait(io, token, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }) catch {};
     }
 
     std.mem.sort(u64, latencies.items, {}, std.sort.asc(u64));

@@ -7,6 +7,7 @@ pub const Host = host.Host;
 pub const Config = host.Config;
 pub const Event = host.Event;
 pub const Reason = host.Reason;
+pub const Transport = host.Transport;
 pub const Delivered = host.Delivered;
 pub const SendError = host.SendError;
 pub const Statistics = host.Statistics;
@@ -28,4 +29,5 @@ test {
     _ = @import("signal.zig");
     _ = @import("nbt.zig");
     _ = @import("worker.zig");
+    _ = @import("raknet.zig");
 }

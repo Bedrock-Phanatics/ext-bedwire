@@ -154,7 +154,7 @@ pub fn build(b: *std.Build) void {
     b.step("bench-php", "Run PHP boundary and end-to-end benchmarks").dependOn(&php_bench.step);
 }
 
-fn nativeImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, local: bool, native_prefix: []const u8, libdeflate: bool, libc_file: ?[]const u8) ?[3]std.Build.Module.Import {
+fn nativeImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, local: bool, native_prefix: []const u8, libdeflate: bool, libc_file: ?[]const u8) ?[4]std.Build.Module.Import {
     const args = .{ .target = target, .optimize = optimize };
     const nethernet = (if (local)
         b.lazyDependency("nethernet_local", .{ .target = target, .optimize = optimize, .@"local-rtc" = true })
@@ -164,6 +164,7 @@ fn nativeImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         .{ .name = "bedwire", .module = b.dependency("bedwire", .{ .target = target, .optimize = optimize, .libdeflate = libdeflate, .@"libc-file" = libc_file }).module("bedwire") },
         .{ .name = "nethernet", .module = nethernet.module("nethernet") },
         .{ .name = "nbt", .module = b.dependency("nbt", args).module("nbt") },
+        .{ .name = "raknet", .module = b.dependency("raknet", args).module("raknet") },
     };
 }
 

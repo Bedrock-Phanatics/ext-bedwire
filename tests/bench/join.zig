@@ -29,8 +29,9 @@ pub fn main(init: std.process.Init) !void {
     var pool = try peer_mod.clientPool(allocator);
     defer pool.deinit();
     const start = peer_mod.nowNs(io);
-    const peer = try peer_mod.Peer.connect(allocator, io, port, &pool, null);
+    const peer = try peer_mod.Peer.connect(allocator, io, .{ .nethernet = port }, &pool, null);
     defer peer.destroy();
+    const connection = peer.connection.nethernet;
 
     const protocol_version = if (init.environ_map.get("BEDWIRE_PROTOCOL")) |text| try std.fmt.parseInt(i32, text, 10) else peer_mod.protocol_version;
     const minecraft_version = init.environ_map.get("BEDWIRE_MINECRAFT_VERSION") orelse peer_mod.minecraft_version;
@@ -59,15 +60,15 @@ pub fn main(init: std.process.Init) !void {
             stay_until = now + @as(u64, seconds) * std.time.ns_per_s;
         } else if (now > deadline) return fail("timed out in state {t}", .{peer.session.state});
 
-        const token = peer.connection.prepareWait();
+        const token = connection.prepareWait();
         // A reader past its rate leaves messages queued, so NetherNet holds the server back as a slow link would.
         const allowed = if (read_rate == 0) std.math.maxInt(u64) else (now - start) / std.time.ns_per_ms * read_rate / 1000;
         while (join.received < allowed) {
-            const event = (peer.connection.poll() catch return fail("connection closed in state {t}", .{peer.session.state})) orelse break;
+            const event = (connection.poll() catch return fail("connection closed in state {t}", .{peer.session.state})) orelse break;
             if (event == .message) try join.deliver(event.message.data);
         }
         try join.requestMore();
-        peer.connection.peer.wakeup.wait(io, token, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }) catch {};
+        connection.peer.wakeup.wait(io, token, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }) catch {};
     }
 
     if (join.record) |writer| try writer.flush();

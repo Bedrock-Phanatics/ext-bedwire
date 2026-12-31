@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 7292ec5cd3f8445d09a9ad2a4ee46e741171fc37 */
+ * Stub hash: 614b9b2e627e432e2a8b4d65f579ec244c65bb14 */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Bedwire_Server___construct, 0, 0, 3)
 	ZEND_ARG_TYPE_INFO(0, address, IS_STRING, 0)
@@ -320,6 +320,18 @@ static zend_class_entry *register_class_Bedwire_Server(void)
 	zend_string *const_REASON_TIMEOUT_name = zend_string_init_interned("REASON_TIMEOUT", sizeof("REASON_TIMEOUT") - 1, 1);
 	zend_declare_typed_class_constant(class_entry, const_REASON_TIMEOUT_name, &const_REASON_TIMEOUT_value, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_LONG));
 	zend_string_release(const_REASON_TIMEOUT_name);
+
+	zval const_TRANSPORT_NETHERNET_value;
+	ZVAL_LONG(&const_TRANSPORT_NETHERNET_value, 0);
+	zend_string *const_TRANSPORT_NETHERNET_name = zend_string_init_interned("TRANSPORT_NETHERNET", sizeof("TRANSPORT_NETHERNET") - 1, 1);
+	zend_declare_typed_class_constant(class_entry, const_TRANSPORT_NETHERNET_name, &const_TRANSPORT_NETHERNET_value, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_LONG));
+	zend_string_release(const_TRANSPORT_NETHERNET_name);
+
+	zval const_TRANSPORT_RAKNET_value;
+	ZVAL_LONG(&const_TRANSPORT_RAKNET_value, 1);
+	zend_string *const_TRANSPORT_RAKNET_name = zend_string_init_interned("TRANSPORT_RAKNET", sizeof("TRANSPORT_RAKNET") - 1, 1);
+	zend_declare_typed_class_constant(class_entry, const_TRANSPORT_RAKNET_name, &const_TRANSPORT_RAKNET_value, ZEND_ACC_PUBLIC, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_LONG));
+	zend_string_release(const_TRANSPORT_RAKNET_name);
 
 	return class_entry;
 }

@@ -5,7 +5,7 @@ The native networking layer for Quark. It is a PHP extension built with [phpz](h
 - **Network:** a dedicated network thread runs the NetherNet transport ([nethernet-zig](https://github.com/Bedrock-Phanatics/nethernet-zig)). That covers HTTP signaling, LAN discovery and WebRTC data channels, and the thread also verifies logins. Sessions are handled by [Bedwire](https://github.com/Bedrock-Phanatics/bedwire): batching, compression, stage checks and rate limits.
 - **NBT:** PocketMine's NBT tag trees are read and written by [nbt-zig](https://github.com/Bedrock-Phanatics/nbt-zig), one native call per document.
 
-Gameplay, players, events, plugins and packet encoding and decoding stay in PHP: events carry each game packet as bytes, and PHP sends already encoded packets. Natively the extension only reads the version-independent handshake packets it needs (network settings, login, play status, resource pack responses and the like). RakNet is not supported: NetherNet is the only transport.
+Gameplay, players, events, plugins and packet encoding and decoding stay in PHP: events carry each game packet as bytes, and PHP sends already encoded packets. Natively the extension only reads the version-independent handshake packets it needs (network settings, login, play status, resource pack responses and the like). With `raknet_port` set, the server also takes RakNet connections ([raknet-zig](https://github.com/Bedrock-Phanatics/raknet-zig)), and PHP handles those sessions the same way.
 
 ## Requirements
 
@@ -34,7 +34,7 @@ zig build -Doptimize=ReleaseFast -Dnative-prefix="$PREFIX" -Dphp-include-dir="$(
 | --- | --- |
 | `zig build test` | Zig unit, integration and stress tests over real NetherNet connections (no PHP needed) |
 | `zig build phpt -Dphp=...` | PHPT tests against the built extension, including real NetherNet sessions |
-| `zig build bench [-- session nbt ring transport]` | Native benchmarks |
+| `zig build bench [-- session nbt ring transport raknet]` | Native benchmarks |
 | `zig build bench-php -Dphp=...` | PHP-side benchmarks. Set `POCKETMINE_VENDOR` to compare against pocketmine/nbt |
 
 Other build options:
@@ -54,7 +54,8 @@ A new Minecraft release needs no native rebuild. Pass its numbers through the `p
 ```
 PHP thread                           network thread (one per Server)
 Bedwire\Server ── command ring ──▶  NetherNet endpoint and LAN listeners
-               ◀─── event ring ───   Bedwire sessions: framing, compression, stage checks,
+               ◀─── event ring ───   RakNet listener (its own thread, optional)
+                                     Bedwire sessions: framing, compression, stage checks,
                                      rate limits, login verification
 Bedwire\Nbt runs on the calling PHP thread with no network involved.
 ```
@@ -77,15 +78,25 @@ Bedwire\Nbt runs on the calling PHP thread with no network involved.
 - Bulk senders, such as resource pack downloads, pace themselves with `sendReceipt()`: a receipt is answered once the reliable send buffer holds no more than what was sent after it, so keeping a bounded amount unanswered never fills the buffer. Waiting receipts are checked every 2 ms, and at most 16 per session are kept, after which the newest absorbs the next.
 - Overload disconnects are also counted by cause: `overload_send_buffer`, `overload_packet_rate`, `overload_byte_rate` and `overload_event_queue`.
 
+**RakNet**
+- With `raknet_port`, a second thread runs the RakNet listener, so acknowledgements never wait for the network thread. It is not started otherwise.
+- RakNet sessions share the slots, limits, queues, events and receipts of NetherNet ones. `EVENT_CONNECT` tells them apart.
+- The network thread runs Bedrock's encryption handshake as soon as the login is verified or `acceptLogin()` is called. PHP never sees those two packets. Whatever PHP sends meanwhile is held back and follows in order.
+- The handshake proves that the client holds the key in its login, which is what signaling proves over NetherNet. A session that fails it closes with `REASON_PROTOCOL`, and one that never answers with `REASON_TIMEOUT`.
+- Until then anyone could be replaying a login they captured. Natively verified logins are only reported once proven. After `acceptLogin()`, the next `EVENT_PACKET` from the session is the proof, so wait for it before kicking another session of the same player or announcing them.
+- Once `receive_queue_bytes` are waiting, the listener stops acknowledging new data, so the sender slows down and nothing is lost.
+- There is no unreliable channel: `sendUnreliable()` to a RakNet session is dropped and counted in `unreliable_dropped`.
+- The server answers RakNet pings, on the LAN too, with what `setStatus()` set.
+
 **Sessions**
 - Session IDs are `generation << 16 | slot`, so a stale ID never reaches a reused slot.
 - Bedwire drives the stage machine from the traffic itself. Packets the server's current stage forbids are dropped and counted.
 - With `serverbound_packets`, an in-game client packet whose ID is not listed is a protocol violation and closes the session with `REASON_PROTOCOL`. Without it, any ID other than the handshake ones is accepted once the client is in game.
-- Vanilla NetherNet framing is used: no `0xfe` batch header, and no Bedrock encryption on top of DTLS.
+- Vanilla framing is used. NetherNet has no `0xfe` batch header and no Bedrock encryption on top of DTLS, RakNet has both.
 
 **Authentication**
 - With `authentication` on (the default), nethernet verifies each client's identity token at signaling against Microsoft's keys. Self-signed identities whose key is listed in `trusted_identity_keys` (your proxies) are accepted too. With `trusted_identities_only`, only those are, so a server behind proxies never negotiates with anyone else.
-- The worker then verifies Microsoft-signed Login tokens natively and reports a verified `EVENT_LOGIN` before the Login packet itself.
+- The worker then verifies Microsoft-signed Login tokens natively and reports a verified `EVENT_LOGIN` before the Login packet itself. Over RakNet both follow the encryption handshake.
 - Any other login (offline, proxy-signed, or one the native check rejects) still reaches PHP. PHP verifies it and calls `acceptLogin()`, and the session cannot leave the login stage before one of the two happens.
 
 ## Usage
@@ -108,7 +119,7 @@ while ($running) {
     for ($i = 0, $n = count($events); $i < $n; $i += 3) {
         [$kind, $session, $data] = [$events[$i], $events[$i + 1], $events[$i + 2]];
         match ($kind) {
-            Server::EVENT_CONNECT => onConnect($session, ...$data),     // [ip:port, network ID, SHA-256 of the DER identity key or null, Microsoft-verified]
+            Server::EVENT_CONNECT => onConnect($session, ...$data),     // [ip:port, network ID, SHA-256 of the DER identity key or null, Microsoft-verified, Server::TRANSPORT_*]
             Server::EVENT_LOGIN => onLogin($session, ...$data),         // [display name, UUID, XUID, client key DER], already verified
             Server::EVENT_PACKET => onPacket($session, $data),          // one encoded game packet
             Server::EVENT_DISCONNECT => onDisconnect($session, $data),  // Server::REASON_*
@@ -171,6 +182,9 @@ $server->stop(2000);
 | `trusted_identity_keys` | none | DER public keys whose self-signed identities pass authenticated signaling (proxies) |
 | `trusted_identities_only` | `false` | Refuse every other identity at signaling, before any WebRTC negotiation; requires `trusted_identity_keys` |
 | `unreliable_events` | false | Deliver unreliable-channel messages as `EVENT_UNRELIABLE` instead of dropping them |
+| `raknet_port` | 0 | UDP port for RakNet, on the server's address (19132 for vanilla). 0 disables it. The network ID of a RakNet session is the client's GUID, and it has no identity key. Can't be combined with `trusted_identities_only` |
+| `raknet_encryption` | true | Bedrock encryption for RakNet sessions. Turn it off only for a server that nobody but its own proxies can reach: without it, a login doesn't prove who sent it. Requires `authentication` to be off |
+| `raknet_handshake_rate` | 20 | RakNet connections, and separately pings, answered per second for one IP, or /64 for IPv6. 0 leaves only the listener-wide limit of 20,000 a second. `max_connections_per_address` and the other signaling limits don't apply to RakNet. Raise it for a server whose players all arrive through one proxy |
 | `stats_interval_ms` | 1000 | Timer for statistics, login timeouts and the LAN advertisement |
 
 `getStatistics()` returns sessions, traffic, packets, rejections, disconnects by cause, refused connections, receive pauses, event stalls and queue usage.
@@ -224,6 +238,17 @@ NBT, using the same pocketmine/nbt objects with byte-identical output:
 | Write | 74 µs | 7.3 µs | 10× |
 | Read | 208 µs | 15 µs | 13.7× |
 
+### RakNet next to NetherNet (loopback)
+
+The same echo with both ends in one process, on a 4-core 2.30 GHz Xeon running Linux, so not comparable with the table below.
+
+| Sessions | Transport | Round trip p50 / p99 | Worker + RakNet thread CPU | Memory per session, both ends |
+| --- | --- | --- | --- | --- |
+| 50 | NetherNet | 0.99 / 2.58 ms | 1.4% | 333 KiB |
+| 50 | RakNet, encrypted | 1.42 / 1.82 ms | 0.6% + 1.0% | 57 KiB |
+| 200 | NetherNet | 0.94 / 3.87 ms | 6.4% | 229 KiB |
+| 200 | RakNet, encrypted | 1.40 / 1.68 ms | 1.8% + 3.2% | 78 KiB |
+
 ### End to end over NetherNet (loopback)
 
 These runs echo one 64-byte packet per session at 20 Hz.
@@ -241,17 +266,19 @@ These loopback measurements put both ends in one process, so the RSS figures fro
 
 ## Testing
 
-- **Zig:** 43 tests, run on Linux and Windows, all over real WebRTC connections. They cover:
+- **Zig:** 65 tests over real WebRTC and RakNet connections, the WebRTC ones also run on Windows. They cover:
   - login, batching, compression and large-frame reassembly;
   - stale IDs, malformed and out-of-stage input, rate limits and backpressure;
   - login timeouts, graceful disconnects and shutdown;
-  - LAN discovery and joins, overlapping servers, and connection churn.
-- **PHPT:** 8 tests, run on PHP 8.4 NTS and ZTS (release, debug, and ASan/UBSan/LeakSanitizer builds) and on Windows ZTS. They cover:
+  - LAN discovery and joins, overlapping servers, and connection churn;
+  - the RakNet encryption handshake, wrong keys, replayed logins, held back sends, and both transports side by side.
+- **PHPT:** 9 tests, run on PHP 8.4 NTS and ZTS (release, debug, and ASan/UBSan/LeakSanitizer builds) and on Windows ZTS. They cover:
   - NBT trees, arguments and lifecycle;
-  - real NetherNet sessions through `Bedwire\Server`.
+  - real NetherNet and RakNet sessions through `Bedwire\Server`.
 
 ## Known limitations
 
+- RakNet has been tested on Linux with raknet-zig's own client, not with a vanilla one or on Windows. Only RakNet version 11, which current Minecraft versions use, is accepted.
 - Native login verification uses the same Microsoft keys nethernet fetches at signaling. It is covered by Bedwire's own OIDC tests, but has not been exercised against a vanilla client here.
 - On Windows, Zig 0.17 lets a second server bind the same signaling port. Linux refuses it.
 - libdatachannel is a shared library, so it has to ship next to the extension.
