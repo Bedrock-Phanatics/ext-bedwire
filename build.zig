@@ -96,9 +96,9 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run.step);
     }
 
-    const phpt = b.addSystemCommand(&.{php});
+    const phpt = b.addSystemCommand(&.{ php, "-n" });
     phpt.addFileArg(phpz_dep.path("tools/php/run-tests.php"));
-    phpt.addArgs(&.{ "-q", "--show-diff", "-p", php, "-d" });
+    phpt.addArgs(&.{ "-q", "-n", "--show-diff", "-p", php, "-d" });
     phpt.addPrefixedFileArg("extension=", binary);
     phpt.addArg("tests/phpt");
     phpt.setCwd(b.path("."));
