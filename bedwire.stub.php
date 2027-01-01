@@ -33,6 +33,9 @@ namespace Bedwire {
         public const int REASON_AUTHENTICATION = 5;
         public const int REASON_TIMEOUT = 6;
 
+        public const int TRANSPORT_NETHERNET = 0;
+        public const int TRANSPORT_RAKNET = 1;
+
         /**
          * Options must include protocol_version (int) and minecraft_version (string). serverbound_packets (list of
          * packet IDs) limits which non-handshake packets clients may send.

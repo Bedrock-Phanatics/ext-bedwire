@@ -1,4 +1,4 @@
-//! Native benchmarks. Pass section names (session, nbt, ring, transport) to run a subset.
+//! Native benchmarks. Pass section names (session, nbt, ring, transport, raknet) to run a subset.
 const std = @import("std");
 const bedwire = @import("bedwire");
 const nethernet = @import("nethernet");
@@ -22,12 +22,16 @@ pub fn main(init: std.process.Init) !void {
         var custom = false;
         for (only) |arg| if (std.fmt.parseInt(usize, arg, 10)) |count| {
             custom = true;
-            try transport(io, count, 20, 5);
+            try transport(io, .nethernet, count, 20, 5);
         } else |_| {};
         if (!custom) {
-            for ([_]usize{ 1, 50, 200 }) |count| try transport(io, count, 20, 5);
-            try idle(io, 50, 5);
+            for ([_]usize{ 1, 50, 200 }) |count| try transport(io, .nethernet, count, 20, 5);
+            try idle(io, .nethernet, 50, 5);
         }
+    }
+    if (selected(only, "raknet")) {
+        for ([_]usize{ 1, 50, 200 }) |count| try transport(io, .raknet, count, 20, 5);
+        try idle(io, .raknet, 50, 5);
     }
 }
 
@@ -247,7 +251,7 @@ fn ringThroughput(io: std.Io) !void {
 /// Plays the PHP side: answers each login step and echoes stamped packets.
 const Server = struct {
     host: *native.Host,
-    /// Any valid key will do, since NetherNet sessions are not encrypted by Bedrock.
+    /// What the RakNet clients log in with. Any valid key does for NetherNet, which Bedrock does not encrypt.
     key: @TypeOf(bedwire.crypto.spki.encode(undefined)),
     steps: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     storage: [6][512]u8 = undefined,
@@ -303,18 +307,25 @@ fn startHost(sessions: usize) !*native.Host {
         .max_negotiations = 64,
         .http_workers = 64,
         .login_timeout_ms = 60_000,
+        .raknet_address = .{ .ip4 = .loopback(0) },
+        .raknet_handshake_rate = 0,
     });
+}
+
+fn targetOf(host: *const native.Host, over: native.Transport) peer_mod.Target {
+    return switch (over) {
+        .nethernet => .{ .nethernet = host.local_address.getPort() },
+        .raknet => .{ .raknet = host.raknet_address.?.getPort() },
+    };
 }
 
 const Group = struct {
     io: std.Io,
-    port: u16,
+    target: peer_mod.Target,
     count: usize,
     size: usize,
     rate_hz: u32,
     wakeup: nethernet.Wakeup = .{},
-    pool: bedwire.BufferPool = undefined,
-    peers: std.ArrayList(*Peer) = .empty,
     latencies: std.ArrayList(u64) = .empty,
     sent: usize = 0,
     ready: std.atomic.Value(bool) = .init(false),
@@ -323,6 +334,7 @@ const Group = struct {
     failed: ?anyerror = null,
 
     fn run(self: *Group) void {
+        defer self.sending.store(false, .release);
         self.runInner() catch |err| {
             self.failed = err;
         };
@@ -330,10 +342,17 @@ const Group = struct {
     }
 
     fn runInner(self: *Group) !void {
-        self.pool = try peer_mod.clientPool(allocator);
+        var pool = try peer_mod.clientPool(allocator);
+        defer pool.deinit();
+        var peers: std.ArrayList(*Peer) = .empty;
+        defer {
+            for (peers.items) |peer| peer.destroy();
+            peers.deinit(allocator);
+        }
+        try peers.ensureTotalCapacityPrecise(allocator, self.count);
         for (0..self.count) |_| {
-            const peer = try Peer.connect(allocator, self.io, self.port, &self.pool, &self.wakeup);
-            try self.peers.append(allocator, peer);
+            const peer = try Peer.connect(allocator, self.io, self.target, &pool, &self.wakeup);
+            peers.appendAssumeCapacity(peer);
             try peer.login();
             peer.latencies = &self.latencies;
         }
@@ -343,24 +362,30 @@ const Group = struct {
         var next = nowNs(self.io);
         while (!self.done.load(.acquire)) {
             const token = self.wakeup.prepare();
-            if (self.sending.load(.acquire) and nowNs(self.io) >= next) {
-                for (self.peers.items) |peer| {
+            if (!self.sending.load(.acquire)) {
+                next = nowNs(self.io);
+            } else if (nowNs(self.io) >= next) {
+                for (peers.items) |peer| {
                     peer.send(&.{peer_mod.stamped(&storage, self.io, self.size)}) catch continue;
                     self.sent += 1;
                 }
                 next += interval;
             }
-            for (self.peers.items) |peer| peer.pump();
-            const wait = (next -| nowNs(self.io)) / std.time.ns_per_us;
+            for (peers.items) |peer| peer.pump();
+            var wait = (next -| nowNs(self.io)) / std.time.ns_per_us;
+            // Nothing signals the wakeup for RakNet
+            if (self.target == .raknet) wait = @min(wait, 1000);
             self.wakeup.wait(self.io, token, .{ .duration = .{ .raw = .fromMicroseconds(@intCast(@max(wait, 100))), .clock = .awake } }) catch {};
+        }
+        const deadline = nowNs(self.io) + 500 * std.time.ns_per_ms;
+        while (self.latencies.items.len < self.sent and nowNs(self.io) < deadline) {
+            for (peers.items) |peer| peer.pump();
+            if (self.latencies.items.len < self.sent) try self.io.sleep(.fromMilliseconds(1), .awake);
         }
     }
 
     fn deinit(self: *Group) void {
-        for (self.peers.items) |peer| peer.destroy();
-        self.peers.deinit(allocator);
         self.latencies.deinit(allocator);
-        self.pool.deinit();
     }
 };
 
@@ -417,12 +442,12 @@ fn percentile(sorted: []const u64, p: f64) f64 {
 }
 
 /// Clients send a stamped packet at `rate_hz`, the host echoes it, and the clients record round trips.
-fn transport(io: std.Io, sessions: usize, rate_hz: u32, seconds: u32) !void {
-    std.debug.print("\n== NetherNet end to end: {d} sessions, {d} Hz each, 64 B packets, {d} s ==\n", .{ sessions, rate_hz, seconds });
+fn transport(io: std.Io, over: native.Transport, sessions: usize, rate_hz: u32, seconds: u32) !void {
+    std.debug.print("\n== {t} end to end: {d} sessions, {d} Hz each, 64 B packets, {d} s ==\n", .{ over, sessions, rate_hz, seconds });
     const rss_before = rssBytes(io);
     const host = try startHost(sessions);
     defer host.destroy();
-    var server: Server = .{ .host = host, .key = bedwire.crypto.spki.encode(bedwire.crypto.spki.Ecdsa.KeyPair.generate(io).public_key) };
+    var server: Server = .{ .host = host, .key = bedwire.crypto.spki.encode(peer_mod.raknetKey().public_key) };
     defer server.steps.deinit(allocator);
 
     const groups = @max(1, sessions / 50);
@@ -432,13 +457,14 @@ fn transport(io: std.Io, sessions: usize, rate_hz: u32, seconds: u32) !void {
     defer allocator.free(threads);
     var started: usize = 0;
     defer for (clients[0..started]) |*group| group.deinit();
-    defer for (threads[0..started]) |thread| thread.join();
+    var joined: usize = 0;
+    defer for (threads[joined..started]) |thread| thread.join();
     defer for (clients[0..started]) |*group| group.done.store(true, .release);
 
     const join_start = nowNs(io);
     for (clients, threads, 0..) |*group, *thread, i| {
         const count = sessions / groups + @intFromBool(i < sessions % groups);
-        group.* = .{ .io = io, .port = host.local_address.getPort(), .count = count, .size = 64, .rate_hz = rate_hz };
+        group.* = .{ .io = io, .target = targetOf(host, over), .count = count, .size = 64, .rate_hz = rate_hz };
         thread.* = try std.Thread.spawn(.{}, Group.run, .{group});
         started += 1;
     }
@@ -457,6 +483,8 @@ fn transport(io: std.Io, sessions: usize, rate_hz: u32, seconds: u32) !void {
     const worker = host.shared.worker_thread.load(.acquire);
     const cpu_start = processCpuNs(io);
     const worker_start = threadCpuNs(io, worker);
+    const listener = host.worker.raknet_listener.?.thread_id.load(.acquire);
+    const listener_start = threadCpuNs(io, listener);
     const start = nowNs(io);
     const end = start + @as(u64, seconds) * std.time.ns_per_s;
     while (nowNs(io) < end) {
@@ -464,14 +492,21 @@ fn transport(io: std.Io, sessions: usize, rate_hz: u32, seconds: u32) !void {
         try server.drain();
     }
     const elapsed = nowNs(io) - start;
-    for (clients) |*group| group.sending.store(false, .release);
+    for (clients) |*group| group.done.store(true, .release);
     const worker_ns = threadCpuNs(io, worker) - worker_start;
+    const listener_ns = threadCpuNs(io, listener) - listener_start;
     const process_ns = processCpuNs(io) - cpu_start;
 
     var latencies: std.ArrayList(u64) = .empty;
     defer latencies.deinit(allocator);
     var sent: usize = 0;
-    for (clients) |*group| {
+    for (clients, threads) |*group, thread| {
+        while (group.sending.load(.acquire)) {
+            host.waitEvents(1);
+            try server.drain();
+        }
+        thread.join();
+        joined += 1;
         sent += group.sent;
         try latencies.appendSlice(allocator, group.latencies.items);
     }
@@ -479,18 +514,18 @@ fn transport(io: std.Io, sessions: usize, rate_hz: u32, seconds: u32) !void {
     const seconds_f = @as(f64, @floatFromInt(elapsed)) / 1e9;
     std.debug.print("sent {d}, echoed {d}, received back {d} ({d:.0} msg/s each way)\n", .{ sent, server.echoed, latencies.items.len, @as(f64, @floatFromInt(server.echoed)) / seconds_f });
     std.debug.print("round trip us: p50 {d:.0}  p95 {d:.0}  p99 {d:.0}  max {d:.0}\n", .{ percentile(latencies.items, 0.5), percentile(latencies.items, 0.95), percentile(latencies.items, 0.99), percentile(latencies.items, 1.0) });
-    std.debug.print("worker thread CPU {d:.1}% of one core, whole process (clients included) {d:.1}%\n", .{ 100 * @as(f64, @floatFromInt(worker_ns)) / @as(f64, @floatFromInt(elapsed)), 100 * @as(f64, @floatFromInt(process_ns)) / @as(f64, @floatFromInt(elapsed)) });
+    std.debug.print("worker thread CPU {d:.1}% of one core, RakNet thread {d:.1}%, whole process (clients included) {d:.1}%\n", .{ 100 * @as(f64, @floatFromInt(worker_ns)) / @as(f64, @floatFromInt(elapsed)), 100 * @as(f64, @floatFromInt(listener_ns)) / @as(f64, @floatFromInt(elapsed)), 100 * @as(f64, @floatFromInt(process_ns)) / @as(f64, @floatFromInt(elapsed)) });
     std.debug.print("RSS growth with sessions (both ends in process): {d:.1} MiB, {d:.0} KiB per session pair\n", .{ @as(f64, @floatFromInt(rss_joined -| rss_before)) / 1048576, @as(f64, @floatFromInt(rss_joined -| rss_before)) / 1024 / @as(f64, @floatFromInt(sessions)) });
 }
 
 /// Logged-in sessions that send nothing, to show what an idle server costs.
-fn idle(io: std.Io, sessions: usize, seconds: u32) !void {
-    std.debug.print("\n== idle: {d} logged-in sessions, no traffic, {d} s ==\n", .{ sessions, seconds });
+fn idle(io: std.Io, over: native.Transport, sessions: usize, seconds: u32) !void {
+    std.debug.print("\n== {t} idle: {d} logged-in sessions, no traffic, {d} s ==\n", .{ over, sessions, seconds });
     const host = try startHost(sessions);
     defer host.destroy();
-    var server: Server = .{ .host = host, .key = bedwire.crypto.spki.encode(bedwire.crypto.spki.Ecdsa.KeyPair.generate(io).public_key) };
+    var server: Server = .{ .host = host, .key = bedwire.crypto.spki.encode(peer_mod.raknetKey().public_key) };
     defer server.steps.deinit(allocator);
-    var group: Group = .{ .io = io, .port = host.local_address.getPort(), .count = sessions, .size = 64, .rate_hz = 1 };
+    var group: Group = .{ .io = io, .target = targetOf(host, over), .count = sessions, .size = 64, .rate_hz = 1 };
     const thread = try std.Thread.spawn(.{}, Group.run, .{&group});
     defer {
         group.done.store(true, .release);
@@ -504,8 +539,13 @@ fn idle(io: std.Io, sessions: usize, seconds: u32) !void {
     if (group.failed) |err| return err;
     const worker = host.shared.worker_thread.load(.acquire);
     const worker_start = threadCpuNs(io, worker);
+    const listener = host.worker.raknet_listener.?.thread_id.load(.acquire);
+    const listener_start = threadCpuNs(io, listener);
     const start = nowNs(io);
     try io.sleep(.fromSeconds(seconds), .awake);
     const elapsed = nowNs(io) - start;
-    std.debug.print("worker thread CPU {d:.2}% of one core\n", .{100 * @as(f64, @floatFromInt(threadCpuNs(io, worker) - worker_start)) / @as(f64, @floatFromInt(elapsed))});
+    std.debug.print("worker thread CPU {d:.2}% of one core, RakNet thread {d:.2}%\n", .{
+        100 * @as(f64, @floatFromInt(threadCpuNs(io, worker) - worker_start)) / @as(f64, @floatFromInt(elapsed)),
+        100 * @as(f64, @floatFromInt(threadCpuNs(io, listener) - listener_start)) / @as(f64, @floatFromInt(elapsed)),
+    });
 }

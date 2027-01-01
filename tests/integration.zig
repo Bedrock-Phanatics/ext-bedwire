@@ -229,7 +229,7 @@ test "a stalled event consumer throttles peers instead of dropping packets" {
 
 // A long statistics interval keeps the periodic sweep away, so every session below is served from its ready mark.
 /// One sequence-numbered packet of incompressible bytes.
-fn numbered(storage: []u8, body: []u8, seq: u32) []const u8 {
+pub fn numbered(storage: []u8, body: []u8, seq: u32) []const u8 {
     var prng = std.Random.DefaultPrng.init(seq);
     prng.random().bytes(body);
     std.mem.writeInt(u32, body[0..4], seq, .little);
@@ -237,7 +237,7 @@ fn numbered(storage: []u8, body: []u8, seq: u32) []const u8 {
 }
 
 /// Retries a full command ring, pumping the client meanwhile when there is one.
-fn sendPatiently(host: *native.Host, session: u64, packet: []const u8, reader: ?*support.Client) !void {
+pub fn sendPatiently(host: *native.Host, session: u64, packet: []const u8, reader: ?*support.Client) !void {
     while (true) {
         host.send(session, &.{packet}) catch |err| switch (err) {
             error.Backpressure => {
@@ -250,7 +250,7 @@ fn sendPatiently(host: *native.Host, session: u64, packet: []const u8, reader: ?
     }
 }
 
-fn receiptPatiently(host: *native.Host, session: u64, id: u64) !void {
+pub fn receiptPatiently(host: *native.Host, session: u64, id: u64) !void {
     while (true) {
         host.sendReceipt(session, id) catch |err| switch (err) {
             error.Backpressure => {
@@ -264,7 +264,7 @@ fn receiptPatiently(host: *native.Host, session: u64, id: u64) !void {
 }
 
 /// Takes the receipts already delivered, checking each answers a later ID than the one before.
-fn takeReceipts(host: *native.Host, session: u64, last: *u64) !void {
+pub fn takeReceipts(host: *native.Host, session: u64, last: *u64) !void {
     while (host.nextEvent()) |event| {
         host.releaseEvents();
         switch (event) {
@@ -281,7 +281,7 @@ fn takeReceipts(host: *native.Host, session: u64, last: *u64) !void {
 }
 
 /// Checks the next packets the client got are numbered from `next.*` on, then frees them.
-fn checkNumbered(client: *support.Client, next: *u32) !void {
+pub fn checkNumbered(client: *support.Client, next: *u32) !void {
     for (client.received.items) |packet| {
         try testing.expectEqual(next.*, std.mem.readInt(u32, packet[1..5], .little));
         next.* += 1;
@@ -491,7 +491,7 @@ test "unreliable messages are dropped without closing the session" {
     defer host.destroy();
     const joined = try support.join(host, .none);
     defer joined.client.destroy();
-    try joined.client.connection.send("\x01\x02", .unreliable);
+    try joined.client.connection.nethernet.send("\x01\x02", .unreliable);
     var a: [64]u8 = undefined;
     const text = packets.raw(&a, packets.text, "after");
     try joined.client.send(&.{text});
@@ -659,7 +659,7 @@ test "the unreliable channel works both ways when enabled" {
     const joined = try support.join(host, .none);
     defer joined.client.destroy();
 
-    try joined.client.connection.send("\x05voice", .unreliable);
+    try joined.client.connection.nethernet.send("\x05voice", .unreliable);
     const event = try support.nextEvent(host, 5000);
     defer event.deinit();
     try testing.expectEqual(joined.session, event.unreliable.session);

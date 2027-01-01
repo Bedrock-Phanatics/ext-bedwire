@@ -48,9 +48,17 @@ const Server = struct {
         if (config.protocol_version == 0) return exception.argumentValueError(3, "must contain option \"protocol_version\"", .{});
         if (config.minecraft_version.len == 0) return exception.argumentValueError(3, "must contain option \"minecraft_version\"", .{});
 
+        // RakNet listens on the same IP, and its port may only be known once the options are parsed
+        if (config.raknet_address) |*raknet_address| {
+            const raknet_port = raknet_address.getPort();
+            raknet_address.* = config.address;
+            raknet_address.setPort(raknet_port);
+        }
+
         const host = native.Host.start(gpa, config) catch |err| return switch (err) {
             error.InvalidConfig => exception.argumentValueError(3, "contains an out-of-range value", .{}),
             error.InvalidTrustedIdentityKey => exception.argumentValueError(3, "option \"trusted_identity_keys\" must contain valid P-384 DER public keys", .{}),
+            error.InvalidRakNetConfig => exception.argumentValueError(3, "option \"raknet_port\" can't be used with \"trusted_identities_only\", nor with authentication while \"raknet_encryption\" is off", .{}),
             else => fail("cannot start server: %s", .{@errorName(err).ptr}),
         };
         return .{ .host = host, .owner = std.Thread.getCurrentId() };
@@ -195,9 +203,9 @@ fn deref(zv: *c.zval) *c.zval {
     return if (Zval.raw.is(zv, .reference)) Zval.raw.asUnchecked(zv, .reference).val() else zv;
 }
 
-const int_options = .{ "max_sessions", "packet_rate", "byte_rate", "login_timeout_ms", "stats_interval_ms", "max_negotiations", "max_negotiations_per_address", "max_connections_per_address", "http_workers", "command_queue_bytes", "event_queue_bytes", "max_batch_bytes", "receive_queue_bytes", "send_buffer_bytes" };
+const int_options = .{ "max_sessions", "packet_rate", "byte_rate", "login_timeout_ms", "stats_interval_ms", "max_negotiations", "max_negotiations_per_address", "max_connections_per_address", "raknet_handshake_rate", "http_workers", "command_queue_bytes", "event_queue_bytes", "max_batch_bytes", "receive_queue_bytes", "send_buffer_bytes" };
 const port_options = .{ "port_range_begin", "port_range_end", "lan_port" };
-const bool_options = .{ "authentication", "udp_mux", "unreliable_events", "trusted_identities_only" };
+const bool_options = .{ "authentication", "udp_mux", "unreliable_events", "raknet_encryption", "trusted_identities_only" };
 
 /// Option lists borrow PHP's strings, which outlive the constructor call that copies them.
 const Lists = struct {
@@ -260,6 +268,13 @@ fn parseOptions(table: *Array, config: *native.Config, path: *[4096:0]u8, lists:
         }
         if (std.mem.eql(u8, key, "trusted_identity_keys")) {
             config.trusted_identity_keys = try stringList(value, "trusted_identity_keys", &lists.trusted_identity_keys, true);
+            continue;
+        }
+        if (std.mem.eql(u8, key, "raknet_port")) {
+            if (!Zval.raw.is(value, .int)) return exception.argumentTypeError(3, "option \"raknet_port\" must be int", .{});
+            const number = std.math.cast(u16, Zval.raw.asUnchecked(value, .int)) orelse
+                return exception.argumentValueError(3, "option \"raknet_port\" must be between 0 and 65535", .{});
+            config.raknet_address = if (number == 0) null else .{ .ip4 = .unspecified(number) };
             continue;
         }
         if (std.mem.eql(u8, key, "protocol_version")) {
@@ -334,11 +349,12 @@ fn appendEvent(list: *Array.ListBuilder, event: native.Delivered) void {
         },
         .connect => |connect| {
             list.append(.int, @bitCast(connect.session));
-            var details = Array.ListBuilder.init(4);
+            var details = Array.ListBuilder.init(5);
             details.appendAssumeCapacity(.string, connect.address);
             details.appendAssumeCapacity(.string, connect.network_id);
             if (connect.identity) |identity| details.appendAssumeCapacity(.string, identity) else details.appendValue(&Zval.raw.nil);
             details.appendAssumeCapacity(.bool, connect.issuer_verified);
+            details.appendAssumeCapacity(.int, @backingInt(connect.transport));
             list.append(.array, details.finish());
         },
         .unreliable => |unreliable| {

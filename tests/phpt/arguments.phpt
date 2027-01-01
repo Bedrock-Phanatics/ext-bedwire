@@ -40,6 +40,13 @@ attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["max_sessions" => 0] + OPTIO
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["port_range_begin" => 70000] + OPTIONS));
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["port_range_begin" => 5000] + OPTIONS));
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["authentication" => 1] + VERSION));
+attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["raknet_port" => "19132"] + OPTIONS));
+attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["raknet_port" => 65536] + OPTIONS));
+attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["raknet_encryption" => 0] + OPTIONS));
+attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["raknet_port" => 19132, "raknet_encryption" => false] + VERSION));
+attempt(function () {
+    (new Bedwire\Server("127.0.0.1", 0, ["raknet_port" => 0, "raknet_encryption" => false] + VERSION))->stop(0);
+});
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["identity_file" => ""] + OPTIONS));
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, [5 => 1] + OPTIONS));
 attempt(fn() => new Bedwire\Server("127.0.0.1", 0, ["unknown_option" => 1] + OPTIONS));
@@ -116,6 +123,11 @@ ValueError: Bedwire\Server::__construct(): Argument #3 ($options) contains an ou
 ValueError: Bedwire\Server::__construct(): Argument #3 ($options) option "port_range_begin" is out of range
 ValueError: Bedwire\Server::__construct(): Argument #3 ($options) contains an out-of-range value
 TypeError: Bedwire\Server::__construct(): Argument #3 ($options) option "authentication" must be bool
+TypeError: Bedwire\Server::__construct(): Argument #3 ($options) option "raknet_port" must be int
+ValueError: Bedwire\Server::__construct(): Argument #3 ($options) option "raknet_port" must be between 0 and 65535
+TypeError: Bedwire\Server::__construct(): Argument #3 ($options) option "raknet_encryption" must be bool
+ValueError: Bedwire\Server::__construct(): Argument #3 ($options) option "raknet_port" can't be used with "trusted_identities_only", nor with authentication while "raknet_encryption" is off
+ok
 ValueError: Bedwire\Server::__construct(): Argument #3 ($options) option "identity_file" must be a path
 ValueError: Bedwire\Server::__construct(): Argument #3 ($options) must use string keys
 ValueError: Bedwire\Server::__construct(): Argument #3 ($options) has unknown option "unknown_option"

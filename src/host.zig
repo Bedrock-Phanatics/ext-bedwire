@@ -5,6 +5,7 @@ const nethernet = @import("nethernet");
 
 const Ring = @import("ring.zig").Ring;
 const signal_mod = @import("signal.zig");
+const Connection = @import("connection.zig").Connection;
 const Worker = @import("worker.zig").Worker;
 
 pub const Event = enum(u32) { connect = 1, disconnect, packet, login, unreliable, receipt };
@@ -12,6 +13,19 @@ pub const Command = enum(u32) { send = 1, disconnect, accept_login, send_unrelia
 pub const Reason = enum(u8) { remote, server, protocol, overload, shutdown, authentication, timeout };
 /// What tripped an `overload` disconnect, counted separately so operators can tell a slow reader from a flood.
 pub const Overload = enum { send_buffer, packet_rate, byte_rate, event_queue };
+
+/// How a session is connected.
+pub const Transport = enum(u1) {
+    nethernet,
+    raknet,
+
+    pub fn of(connection: Connection) Transport {
+        return switch (connection) {
+            .nethernet => .nethernet,
+            .raknet => .raknet,
+        };
+    }
+};
 
 pub const max_sessions_limit = 1 << 16;
 pub const max_frame_bytes = 4 * 1024 * 1024;
@@ -72,6 +86,13 @@ pub const Config = struct {
     trusted_identities_only: bool = false,
     /// Deliver messages from the unreliable channel as events instead of dropping them.
     unreliable_events: bool = false,
+    /// Also accept RakNet connections on this UDP address.
+    raknet_address: ?std.Io.net.IpAddress = null,
+    /// Bedrock's encryption for RakNet sessions, which also proves that the player holds the login's key. Without it
+    /// anyone who sees a login could send it again, so only a server reached solely through its proxies goes without.
+    raknet_encryption: bool = true,
+    /// RakNet connections, and separately pings, answered per second for one address. 0 has no limit per address.
+    raknet_handshake_rate: u32 = 20,
 
     pub fn validate(self: Config) !void {
         if (self.max_sessions == 0 or self.max_sessions >= max_sessions_limit) return error.InvalidConfig;
@@ -90,6 +111,8 @@ pub const Config = struct {
         _ = nethernet.advertise.Addresses.parse(self.advertise_addresses) catch return error.InvalidConfig;
         for (self.trusted_identity_keys) |key| _ = bedwire.crypto.spki.decode(key) catch return error.InvalidTrustedIdentityKey;
         if (self.trusted_identities_only and self.trusted_identity_keys.len == 0) return error.InvalidConfig;
+        // RakNet has no signaling where an identity could be refused, and a verified login has to be bound to its sender
+        if (self.raknet_address != null and (self.trusted_identities_only or (self.authentication and !self.raknet_encryption))) return error.InvalidRakNetConfig;
         if (self.bind_address) |address| if (address.len == 0 or address.len > 64) return error.InvalidConfig;
         const reserve = @as(usize, self.max_sessions) * Worker.obligation_bytes;
         if (reserve > self.event_queue_bytes / 4) return error.InvalidConfig;
@@ -204,7 +227,7 @@ pub fn sessionParts(id: u64) ?struct { index: u32, generation: u32 } {
 
 pub const Delivered = union(Event) {
     /// `identity` is the SHA-256 of the client's DER identity key, `issuer_verified` whether Minecraft's keys signed it.
-    connect: struct { session: u64, address: []const u8, network_id: []const u8, identity: ?[]const u8, issuer_verified: bool },
+    connect: struct { session: u64, address: []const u8, network_id: []const u8, identity: ?[]const u8, issuer_verified: bool, transport: Transport },
     disconnect: struct { session: u64, reason: Reason },
     packet: struct { session: u64, bytes: []const u8 },
     login: struct { session: u64, name: []const u8, uuid: []const u8, xuid: []const u8, client_key: []const u8 },
@@ -247,6 +270,7 @@ pub const Host = struct {
     worker: *Worker,
     thread: ?std.Thread = null,
     local_address: std.Io.net.IpAddress,
+    raknet_address: ?std.Io.net.IpAddress,
     stopped: bool = false,
     /// Owns the copies of the configured strings, which every new connection reads.
     strings: std.heap.ArenaAllocator,
@@ -263,6 +287,7 @@ pub const Host = struct {
             .config = config,
             .worker = undefined,
             .local_address = undefined,
+            .raknet_address = null,
             .strings = .init(allocator),
         };
         errdefer shared_io.release();
@@ -289,6 +314,7 @@ pub const Host = struct {
         self.worker = try Worker.create(allocator, self.io_handle, &self.shared, &self.config);
         errdefer self.worker.destroy();
         self.local_address = self.worker.listener.server.socket.address;
+        if (self.worker.raknet_listener) |listener| self.raknet_address = listener.localAddress();
         // The path is only read while the worker starts.
         self.config.identity_file = null;
 
@@ -491,7 +517,8 @@ pub const Host = struct {
                     .session = session,
                     .address = address,
                     .identity = if (identity_len == 0) null else identity,
-                    .issuer_verified = bytes[11] != 0,
+                    .issuer_verified = bytes[11] & 1 != 0,
+                    .transport = @fromBackingInt(@intCast(bytes[11] >> 1)),
                     .network_id = bytes[12 + address_len + identity_len ..],
                 } };
             },

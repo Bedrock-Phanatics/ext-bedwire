@@ -1,7 +1,8 @@
-//! A NetherNet game client for benchmarks: it logs in like vanilla and timestamps its traffic.
+//! A game client for benchmarks, over NetherNet or RakNet: it logs in like vanilla and timestamps its traffic.
 const std = @import("std");
 const bedwire = @import("bedwire");
 const nethernet = @import("nethernet");
+const raknet = @import("raknet");
 
 const control = bedwire.control;
 const Ecdsa = bedwire.crypto.spki.Ecdsa;
@@ -33,19 +34,51 @@ pub fn stamped(storage: []u8, io: std.Io, size: usize) []const u8 {
     return storage[0..size];
 }
 
+/// The key every RakNet client here logs in with, so a server can accept it without reading the login.
+pub fn raknetKey() Ecdsa.KeyPair {
+    return Ecdsa.KeyPair.generateDeterministic(@splat(7)) catch unreachable;
+}
+
+/// Where a server listens on this machine: `<port>` for NetherNet or `raknet:<port>`.
+pub const Target = union(enum) {
+    nethernet: u16,
+    raknet: u16,
+
+    pub fn parse(text: []const u8) !Target {
+        const prefix = "raknet:";
+        if (std.mem.startsWith(u8, text, prefix)) return .{ .raknet = try std.fmt.parseInt(u16, text[prefix.len..], 10) };
+        return .{ .nethernet = try std.fmt.parseInt(u16, text, 10) };
+    }
+};
+
 pub const Peer = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    connection: *nethernet.Connection,
+    connection: union(enum) { nethernet: *nethernet.Connection, raknet: *raknet.Client },
     session: bedwire.Session,
     key: Ecdsa.KeyPair,
     received: usize = 0,
     closed: bool = false,
     latencies: ?*std.ArrayList(u64) = null,
 
-    pub fn connect(allocator: std.mem.Allocator, io: std.Io, port: u16, pool: *bedwire.BufferPool, wakeup: ?*nethernet.Wakeup) !*Peer {
+    pub fn connect(allocator: std.mem.Allocator, io: std.Io, target: Target, pool: *bedwire.BufferPool, wakeup: ?*nethernet.Wakeup) !*Peer {
         const self = try allocator.create(Peer);
         errdefer allocator.destroy(self);
+        const port = switch (target) {
+            .nethernet => |port| port,
+            .raknet => |port| {
+                const client = try raknet.Client.connect(allocator, io, .{ .ip4 = .loopback(port) }, .{});
+                errdefer client.destroy();
+                self.* = .{
+                    .allocator = allocator,
+                    .io = io,
+                    .connection = .{ .raknet = client },
+                    .session = try bedwire.Session.init(.client, .{ .pool = pool }),
+                    .key = raknetKey(),
+                };
+                return self;
+            },
+        };
         var origin: [64]u8 = undefined;
         var random: [8]u8 = undefined;
         io.random(&random);
@@ -57,7 +90,7 @@ pub const Peer = struct {
         self.* = .{
             .allocator = allocator,
             .io = io,
-            .connection = connection,
+            .connection = .{ .nethernet = connection },
             .session = try bedwire.Session.init(.client, .{ .pool = pool, .policy = .{ .encryption = .disabled, .batch_header = false } }),
             .key = Ecdsa.KeyPair.generate(io),
         };
@@ -67,20 +100,32 @@ pub const Peer = struct {
 
     pub fn destroy(self: *Peer) void {
         self.session.deinit();
-        self.connection.destroy();
+        switch (self.connection) {
+            inline else => |connection| connection.destroy(),
+        }
         self.allocator.destroy(self);
     }
 
     pub fn send(self: *Peer, batch: []const []const u8) !void {
         const frame = try self.session.encode(batch);
         defer frame.release();
-        try self.connection.send(frame.bytes, .reliable);
+        switch (self.connection) {
+            .nethernet => |connection| try connection.send(frame.bytes, .reliable),
+            .raknet => |client| try client.send(frame.bytes, .reliable_ordered, 0),
+        }
     }
 
     /// Handles everything already queued without blocking.
     pub fn pump(self: *Peer) void {
+        const connection = switch (self.connection) {
+            .nethernet => |connection| connection,
+            .raknet => |client| {
+                self.pumpRakNet(client, 0);
+                return;
+            },
+        };
         while (!self.closed) {
-            const event = self.connection.poll() catch {
+            const event = connection.poll() catch {
                 self.closed = true;
                 return;
             } orelse return;
@@ -90,10 +135,42 @@ pub const Peer = struct {
         }
     }
 
+    fn pumpRakNet(self: *Peer, client: *raknet.Client, wait_ms: i64) void {
+        // A poll may consume only an ACK. Drain ready datagrams without starving other peers.
+        for (0..16) |_| {
+            _ = client.poll(.{ .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake } }, self, onMessage) catch |err| {
+                if (err != error.Timeout) self.closed = true;
+                return;
+            };
+            self.closed = client.isClosed();
+            if (self.closed or wait_ms != 0) return;
+        }
+    }
+
+    fn onMessage(context: *anyopaque, payload: raknet.BorrowedPayload) error{ApplicationFailure}!void {
+        const self: *Peer = @ptrCast(@alignCast(context));
+        self.deliver(payload.bytes) catch return error.ApplicationFailure;
+    }
+
     fn deliver(self: *Peer, payload: []const u8) !void {
+        if (try self.read(payload)) {
+            var storage: [8]u8 = undefined;
+            try self.send(&.{try control.encode(&storage, control.ClientToServerHandshake{})});
+            try self.session.advance(.resource_packs);
+        }
+    }
+
+    /// True when the server asked for encryption, which is then answered.
+    fn read(self: *Peer, payload: []const u8) !bool {
+        var secured = false;
         var batch = try self.session.ingest(payload);
         defer batch.deinit();
         while (batch.next()) |packet| {
+            if (packet.kind == .server_to_client_handshake) {
+                try self.session.acceptServerHandshakePacket(self.allocator, packet, self.key.secret_key);
+                secured = true;
+                continue;
+            }
             self.received += 1;
             if (packet.kind == .network_settings) try self.session.negotiateFromSettings(packet);
             if (packet.id == stamp_id and packet.bytes.len >= 9) {
@@ -103,6 +180,7 @@ pub const Peer = struct {
                 }
             }
         }
+        return secured;
     }
 
     pub fn waitFor(self: *Peer, count: usize, timeout_ms: u32) !void {
@@ -110,10 +188,17 @@ pub const Peer = struct {
         while (self.received < count) {
             if (self.closed) return error.ConnectionClosed;
             if (nowNs(self.io) > end) return error.Timeout;
-            const token = self.connection.prepareWait();
+            const connection = switch (self.connection) {
+                .nethernet => |connection| connection,
+                .raknet => |client| {
+                    self.pumpRakNet(client, 5);
+                    continue;
+                },
+            };
+            const token = connection.prepareWait();
             self.pump();
             if (self.received >= count) break;
-            self.connection.peer.wakeup.wait(self.io, token, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }) catch {};
+            connection.peer.wakeup.wait(self.io, token, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }) catch {};
         }
     }
 
