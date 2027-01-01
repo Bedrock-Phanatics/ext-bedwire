@@ -68,6 +68,11 @@ const Inbox = struct {
         try filling.ends.ensureUnusedCapacity(allocator, 1);
         try filling.bytes.appendSlice(allocator, message);
         filling.ends.appendAssumeCapacity(@intCast(filling.bytes.items.len));
+        return self.shouldPause();
+    }
+
+    fn shouldPause(self: *const Inbox) bool {
+        const filling = &self.filling;
         return filling.bytes.items.len >= self.pause_bytes or filling.ends.items.len >= pause_messages;
     }
 
@@ -129,7 +134,8 @@ pub const Connection = struct {
         if (self.inbox.emptied and self.paused.load(.acquire)) {
             listener.lock();
             defer listener.unlock();
-            self.holdSender(false);
+            // The producer may have refilled the inbox before we acquired its lock.
+            if (!self.inbox.shouldPause()) self.holdSender(false);
         }
         const message = received orelse return null;
         self.received_bytes += message.len;
@@ -238,7 +244,7 @@ pub const Listener = struct {
     /// For measuring the thread's CPU time.
     thread_id: std.atomic.Value(u64) = .init(0),
     /// Accepted and not yet taken by the network thread. As large as the server, so adding never fails.
-    arrivals: std.ArrayList(*Connection) = .empty,
+    arrivals: std.Deque(*Connection) = .empty,
     /// Lets the network thread skip the lock while nobody joins.
     waiting: std.atomic.Value(usize) = .init(0),
     advertised_ms: i64 = 0,
@@ -269,7 +275,7 @@ pub const Listener = struct {
             .receive_queue_bytes = options.receive_queue_bytes,
             .send_buffer_bytes = options.send_buffer_bytes,
         };
-        try self.arrivals.ensureTotalCapacity(allocator, options.max_sessions);
+        try self.arrivals.ensureTotalCapacityPrecise(allocator, options.max_sessions);
         errdefer self.arrivals.deinit(allocator);
         const rate = if (options.handshakes_per_second_per_address == 0) std.math.maxInt(u32) else options.handshakes_per_second_per_address;
         self.server = try .listen(allocator, io, address, .{
@@ -303,9 +309,9 @@ pub const Listener = struct {
         if (self.waiting.load(.acquire) == 0) return null;
         self.lock();
         defer self.unlock();
-        if (self.arrivals.items.len == 0) return null;
-        self.waiting.store(self.arrivals.items.len - 1, .release);
-        return self.arrivals.orderedRemove(0);
+        const connection = self.arrivals.popFront() orelse return null;
+        self.waiting.store(self.arrivals.len, .release);
+        return connection;
     }
 
     fn lock(self: *Listener) void {
@@ -336,7 +342,8 @@ pub const Listener = struct {
             self.lock();
             defer self.unlock();
             const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-            _ = (if (readable)
+            // A zero deadline can mean unread datagrams from the last batch, even on a quiet socket.
+            _ = (if (readable or self.server.nextDeadline() == 0)
                 self.server.poll(milliseconds(1), callbacks)
             else
                 self.server.processTimers(@intCast(now_ms), callbacks)) catch self.failed();
@@ -360,7 +367,7 @@ pub const Listener = struct {
 
     fn onConnected(context: *anyopaque, session: *raknet.Session) error{ApplicationFailure}!void {
         const self: *Listener = @ptrCast(@alignCast(context));
-        if (self.arrivals.items.len == self.arrivals.capacity) return error.ApplicationFailure;
+        if (self.arrivals.len == self.arrivals.buffer.len) return error.ApplicationFailure;
         const connection = self.allocator.create(Connection) catch return error.ApplicationFailure;
         connection.* = .{
             .listener = self,
@@ -370,8 +377,8 @@ pub const Listener = struct {
             .session = session,
         };
         session.setUserData(connection);
-        self.arrivals.appendAssumeCapacity(connection);
-        self.waiting.store(self.arrivals.items.len, .release);
+        self.arrivals.pushBackAssumeCapacity(connection);
+        self.waiting.store(self.arrivals.len, .release);
         self.wakeup.signal(self.io);
     }
 
@@ -414,7 +421,7 @@ fn advertisement(buffer: []u8, status: nethernet.EndpointServerStatus, guid: u64
 // The client splits on every semicolon a backslash doesn't escape
 fn writeField(w: *std.Io.Writer, text: []const u8) !void {
     for (text) |byte| {
-        if (byte == ';') try w.writeByte('\\');
+        if (byte == ';' or byte == '\\') try w.writeByte('\\');
         try w.writeByte(byte);
     }
 }
@@ -423,8 +430,8 @@ const testing = std.testing;
 
 test "server list entries escape separators" {
     var buffer: [256]u8 = undefined;
-    const status: nethernet.EndpointServerStatus = .{ .name = "a;b", .protocol = 2259, .version = "1.26.70", .level = "world", .players = 7, .max_players = 20, .game_type = 1 };
-    try testing.expectEqualStrings("MCPE;a\\;b;2259;1.26.70;7;20;42;world;Creative;1;19132;19132;", try advertisement(&buffer, status, 42, 19132));
+    const status: nethernet.EndpointServerStatus = .{ .name = "a;b\\", .protocol = 2259, .version = "1.26.70", .level = "world", .players = 7, .max_players = 20, .game_type = 1 };
+    try testing.expectEqualStrings("MCPE;a\\;b\\\\;2259;1.26.70;7;20;42;world;Creative;1;19132;19132;", try advertisement(&buffer, status, 42, 19132));
     try testing.expectError(error.WriteFailed, advertisement(buffer[0..16], status, 42, 19132));
 }
 
@@ -452,4 +459,10 @@ test "an inbox keeps order across swaps, bounds itself and drains before it clos
     try testing.expectEqual(large.len, (try inbox.next(allocator, io)).?.len);
     try testing.expect(try inbox.next(allocator, io) == null);
     try testing.expect(inbox.reading.bytes.capacity <= Inbox.idle_bytes);
+
+    // A refill between the worker's swap and its resume check must keep the sender paused.
+    for (0..Inbox.pause_messages) |_| _ = try inbox.push(allocator, io, "");
+    try testing.expect(inbox.emptied and inbox.shouldPause());
+    _ = try inbox.next(allocator, io);
+    try testing.expect(!inbox.shouldPause());
 }
