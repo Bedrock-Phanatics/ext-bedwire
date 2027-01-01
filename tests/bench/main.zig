@@ -326,8 +326,6 @@ const Group = struct {
     size: usize,
     rate_hz: u32,
     wakeup: nethernet.Wakeup = .{},
-    pool: bedwire.BufferPool = undefined,
-    peers: std.ArrayList(*Peer) = .empty,
     latencies: std.ArrayList(u64) = .empty,
     sent: usize = 0,
     ready: std.atomic.Value(bool) = .init(false),
@@ -336,6 +334,7 @@ const Group = struct {
     failed: ?anyerror = null,
 
     fn run(self: *Group) void {
+        defer self.sending.store(false, .release);
         self.runInner() catch |err| {
             self.failed = err;
         };
@@ -343,10 +342,17 @@ const Group = struct {
     }
 
     fn runInner(self: *Group) !void {
-        self.pool = try peer_mod.clientPool(allocator);
+        var pool = try peer_mod.clientPool(allocator);
+        defer pool.deinit();
+        var peers: std.ArrayList(*Peer) = .empty;
+        defer {
+            for (peers.items) |peer| peer.destroy();
+            peers.deinit(allocator);
+        }
+        try peers.ensureTotalCapacityPrecise(allocator, self.count);
         for (0..self.count) |_| {
-            const peer = try Peer.connect(allocator, self.io, self.target, &self.pool, &self.wakeup);
-            try self.peers.append(allocator, peer);
+            const peer = try Peer.connect(allocator, self.io, self.target, &pool, &self.wakeup);
+            peers.appendAssumeCapacity(peer);
             try peer.login();
             peer.latencies = &self.latencies;
         }
@@ -356,26 +362,30 @@ const Group = struct {
         var next = nowNs(self.io);
         while (!self.done.load(.acquire)) {
             const token = self.wakeup.prepare();
-            if (self.sending.load(.acquire) and nowNs(self.io) >= next) {
-                for (self.peers.items) |peer| {
+            if (!self.sending.load(.acquire)) {
+                next = nowNs(self.io);
+            } else if (nowNs(self.io) >= next) {
+                for (peers.items) |peer| {
                     peer.send(&.{peer_mod.stamped(&storage, self.io, self.size)}) catch continue;
                     self.sent += 1;
                 }
                 next += interval;
             }
-            for (self.peers.items) |peer| peer.pump();
+            for (peers.items) |peer| peer.pump();
             var wait = (next -| nowNs(self.io)) / std.time.ns_per_us;
             // Nothing signals the wakeup for RakNet
             if (self.target == .raknet) wait = @min(wait, 1000);
             self.wakeup.wait(self.io, token, .{ .duration = .{ .raw = .fromMicroseconds(@intCast(@max(wait, 100))), .clock = .awake } }) catch {};
         }
+        const deadline = nowNs(self.io) + 500 * std.time.ns_per_ms;
+        while (self.latencies.items.len < self.sent and nowNs(self.io) < deadline) {
+            for (peers.items) |peer| peer.pump();
+            if (self.latencies.items.len < self.sent) try self.io.sleep(.fromMilliseconds(1), .awake);
+        }
     }
 
     fn deinit(self: *Group) void {
-        for (self.peers.items) |peer| peer.destroy();
-        self.peers.deinit(allocator);
         self.latencies.deinit(allocator);
-        self.pool.deinit();
     }
 };
 
@@ -447,7 +457,8 @@ fn transport(io: std.Io, over: native.Transport, sessions: usize, rate_hz: u32, 
     defer allocator.free(threads);
     var started: usize = 0;
     defer for (clients[0..started]) |*group| group.deinit();
-    defer for (threads[0..started]) |thread| thread.join();
+    var joined: usize = 0;
+    defer for (threads[joined..started]) |thread| thread.join();
     defer for (clients[0..started]) |*group| group.done.store(true, .release);
 
     const join_start = nowNs(io);
@@ -481,7 +492,7 @@ fn transport(io: std.Io, over: native.Transport, sessions: usize, rate_hz: u32, 
         try server.drain();
     }
     const elapsed = nowNs(io) - start;
-    for (clients) |*group| group.sending.store(false, .release);
+    for (clients) |*group| group.done.store(true, .release);
     const worker_ns = threadCpuNs(io, worker) - worker_start;
     const listener_ns = threadCpuNs(io, listener) - listener_start;
     const process_ns = processCpuNs(io) - cpu_start;
@@ -489,7 +500,13 @@ fn transport(io: std.Io, over: native.Transport, sessions: usize, rate_hz: u32, 
     var latencies: std.ArrayList(u64) = .empty;
     defer latencies.deinit(allocator);
     var sent: usize = 0;
-    for (clients) |*group| {
+    for (clients, threads) |*group, thread| {
+        while (group.sending.load(.acquire)) {
+            host.waitEvents(1);
+            try server.drain();
+        }
+        thread.join();
+        joined += 1;
         sent += group.sent;
         try latencies.appendSlice(allocator, group.latencies.items);
     }

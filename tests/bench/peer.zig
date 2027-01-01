@@ -67,10 +67,12 @@ pub const Peer = struct {
         const port = switch (target) {
             .nethernet => |port| port,
             .raknet => |port| {
+                const client = try raknet.Client.connect(allocator, io, .{ .ip4 = .loopback(port) }, .{});
+                errdefer client.destroy();
                 self.* = .{
                     .allocator = allocator,
                     .io = io,
-                    .connection = .{ .raknet = try .connect(allocator, io, .{ .ip4 = .loopback(port) }, .{}) },
+                    .connection = .{ .raknet = client },
                     .session = try bedwire.Session.init(.client, .{ .pool = pool }),
                     .key = raknetKey(),
                 };
@@ -134,10 +136,15 @@ pub const Peer = struct {
     }
 
     fn pumpRakNet(self: *Peer, client: *raknet.Client, wait_ms: i64) void {
-        _ = client.poll(.{ .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake } }, self, onMessage) catch |err| if (err != error.Timeout) {
-            self.closed = true;
-        };
-        if (client.isClosed()) self.closed = true;
+        // A poll may consume only an ACK. Drain ready datagrams without starving other peers.
+        for (0..16) |_| {
+            _ = client.poll(.{ .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake } }, self, onMessage) catch |err| {
+                if (err != error.Timeout) self.closed = true;
+                return;
+            };
+            self.closed = client.isClosed();
+            if (self.closed or wait_ms != 0) return;
+        }
     }
 
     fn onMessage(context: *anyopaque, payload: raknet.BorrowedPayload) error{ApplicationFailure}!void {

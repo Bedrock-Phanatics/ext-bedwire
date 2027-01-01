@@ -29,9 +29,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const join_start = peer_mod.nowNs(io);
+    try peers.ensureTotalCapacityPrecise(allocator, sessions);
     for (0..sessions) |_| {
         const peer = try peer_mod.Peer.connect(allocator, io, target, &pool, &wakeup);
-        try peers.append(allocator, peer);
+        peers.appendAssumeCapacity(peer);
         try peer.login();
         peer.latencies = &latencies;
     }
