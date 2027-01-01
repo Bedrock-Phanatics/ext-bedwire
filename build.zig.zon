@@ -13,8 +13,8 @@
             .hash = "bedwire-0.10.0-6vrYrbKyIQAiWOwbTRQ0ELxl7zQl6of8EwWQOzsqZ7z9",
         },
         .raknet = .{
-            .url = "git+https://github.com/kittenlord137/raknet-zig#6ade4b959aa3b28b0a1f899e10ca8762ed0699e4",
-            .hash = "zig_raknet-0.4.0-1HPoU9YBEAD5cJVh3XbZo7gNHyTEPbVEV0srZ766ViNx",
+            .url = "git+https://github.com/kittenlord137/raknet-zig#0bafb24daff09c64099e89f0b6e0d3b6ecbb8c55",
+            .hash = "zig_raknet-0.4.0-1HPoUyoSEABQ8Kwk-2N_r-0dIeZ-3sWtxw_oiRaUtQf8",
         },
         .nethernet_local = .{ .path = "../nethernet-zig", .lazy = true },
         .nethernet = .{
